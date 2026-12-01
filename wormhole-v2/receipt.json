@@ -90,6 +90,10 @@
       ]
     }
   },
+  "counts": {
+    "fit_rows": 1152,
+    "margin_rows": 576
+  },
   "encoder_check": {
     "all_tensors_identical": false,
     "hash_method": "SHA-256 of stored tensor bytes (bfloat16 viewed as int16)",
@@ -186,7 +190,7 @@
     },
     "stored_as": "float16 .npz per image, keys: post (features), pre (vision-encoder output before connector)"
   },
-  "last_updated_utc": "2026-12-01T21:59:15Z",
+  "last_updated_utc": "2026-12-01T23:13:30Z",
   "models": {
     "256M": {
       "model_safetensors_bytes": 513028808,
@@ -203,6 +207,134 @@
       "resolved_by": "huggingface_hub.model_info(...).sha",
       "revision_sha": "753c1752602b5e739af7a7fa6947a635051897a3",
       "text_dim": 960
+    }
+  },
+  "outputs": {
+    "files_sha256": {
+      ".gitignore": {
+        "bytes": 31,
+        "sha256": "9072e54c2775266c06a9884f9bec0dd73066a519e2b0a4747dd5d36d51944933"
+      },
+      "DEVIATIONS.md": {
+        "bytes": 12555,
+        "sha256": "c329b8732f7647d1785282ce40c27f30ab261648f84b6bfe50671d70ddeab91c"
+      },
+      "README.md": {
+        "bytes": 4308,
+        "sha256": "39e1895ae53b0b2b064ff4ccab184fcc501b4f662250208f74fff039efa0c4d7"
+      },
+      "checks/determinism.txt": {
+        "bytes": 982,
+        "sha256": "31d1b2ed2710f98acfae07f0f150a82eb5930d69909df5c890bc0640063f10bc"
+      },
+      "checks/encoder_hash.csv": {
+        "bytes": 52854,
+        "sha256": "7ed2cbafb60b0f8a8c77bdfc83bfce3cfc2564fc6a124e95d6bc111141ee2893"
+      },
+      "checks/installed_source_check.txt": {
+        "bytes": 9328,
+        "sha256": "3ca727692ec836c404247b10c8816d63a9b5cac2ecaffc732b554b4097bab2dc"
+      },
+      "checks/moving_dot.csv": {
+        "bytes": 4291,
+        "sha256": "c54496e84f4945478785d198f773c2e440c0fcab3b99fe655265ce9cd52f58e1"
+      },
+      "checks/moving_dot_diagnostics.txt": {
+        "bytes": 706,
+        "sha256": "7e1c9775bde12b4c17d404e95542b017f734fa11d7af81dd6b86cb798baee7b9"
+      },
+      "checks/pre_connector_cross_model.txt": {
+        "bytes": 284,
+        "sha256": "81b47a8bea59297916a827d14cfae36133900556100d1c374aada4d26327ee7a"
+      },
+      "manifests/conditions.csv": {
+        "bytes": 1928,
+        "sha256": "3cb1c8e4a363a457bbb7c54fcf6176754a289dbd1f04deb1c2c82f0708de8e14"
+      },
+      "manifests/images.csv": {
+        "bytes": 755992,
+        "sha256": "0e54c62af3e14acca15b34a60984211f506bb8312516a58db5cce9d06c652207"
+      },
+      "manifests/records.csv": {
+        "bytes": 952299,
+        "sha256": "ff6a615bdb7113dada55c092ff533ce63ce66b40090c8c8a8ecd82b8627f6ee3"
+      },
+      "manifests/scenes.csv": {
+        "bytes": 233685,
+        "sha256": "3504c194c68e838cad3801cfb5dba9bdad3c7a31405bf54f3691e0f806374182"
+      },
+      "results/breakdown_palette_strength_domain.csv": {
+        "bytes": 909834,
+        "sha256": "b5b9890734c443f27c7698067104b0ed7e5335f6f281c5c2f47b302314b06dec"
+      },
+      "results/cv_choices.csv": {
+        "bytes": 7469,
+        "sha256": "04ecaf2dc3fc0123e14c2dd514b2a8a1160506aa22bcd9c34bbdfc8c7359ed46"
+      },
+      "results/fits.csv": {
+        "bytes": 345913,
+        "sha256": "276f31a82210c8409f6fd7145372ac2a02f952f4724c5ca0091b4289962a07ee"
+      },
+      "results/null_margins.csv": {
+        "bytes": 87387,
+        "sha256": "ac292e94252ed870d9f9d65f1117163ecf8f30f7b8950e6cd81527cf2a305c07"
+      },
+      "results/spectra.csv": {
+        "bytes": 29507,
+        "sha256": "5e3bda565c11e05b85b0e6f47410ca445b87926e0e7e798d21e6eadfdca9b316"
+      },
+      "results/summary.md": {
+        "bytes": 18146,
+        "sha256": "2511f69efc6da9fac1c094d5e0922be2a6563dff35921d867e778146145d9dbd"
+      },
+      "scripts/00_env_and_models.py": {
+        "bytes": 10049,
+        "sha256": "3eadb202a121df8f95f6d3fe7392f7db6ddd6cfd97db1d28915d44f410019641"
+      },
+      "scripts/01_stimuli.py": {
+        "bytes": 11046,
+        "sha256": "bd4c7fd39c884bd4394b62de524da6e5b1b800a13d92107bf1ade33a8390bb5d"
+      },
+      "scripts/02_conditions_and_tint.py": {
+        "bytes": 13805,
+        "sha256": "89a9167f94002ff8c460278f1e8b5f4f5b0ba0965d035f2705635e9e51dd7e9a"
+      },
+      "scripts/03_extract_features.py": {
+        "bytes": 7350,
+        "sha256": "1c9e67793ae6379833dfd1beb7e3fb6cf11b0d260bee5d1ea0485583bb645a9d"
+      },
+      "scripts/04_checks.py": {
+        "bytes": 10720,
+        "sha256": "8758cb214d3e289a685ef46898b13c3342ede0aadee327b118fd06c4b47eb529"
+      },
+      "scripts/05_fit.py": {
+        "bytes": 17641,
+        "sha256": "d650c3ad3da13e458dbf1f38013d22150a794a7ec3d617b06f2014d98c40612e"
+      },
+      "scripts/06_report.py": {
+        "bytes": 24978,
+        "sha256": "6787d38c6fe960fe669c16ecb7cd700926a87f2f9b5bc18ab85de504af5bf6ca"
+      },
+      "scripts/all_scripts.txt": {
+        "bytes": 113883,
+        "sha256": "5ea5bca2fdeb57fb2005f61577a503eba0f2cf183c148eceb2f0bc462feeb381"
+      },
+      "scripts/common.py": {
+        "bytes": 7912,
+        "sha256": "3ef3e961f362518caa7286c7df277f5ab5ede02f48e5f89a736191cd493665aa"
+      },
+      "scripts/run_all.sh": {
+        "bytes": 583,
+        "sha256": "2242b5a319b45d9353db7ee884f5ad4941b5792b43acf6936177db2c0061cf0c"
+      },
+      "scripts/test_numerics.py": {
+        "bytes": 3851,
+        "sha256": "559337322019b574f7a1eea4d0d13d1c35e83273df5c4ec3e381dc20bfc0176f"
+      },
+      "scripts/verify_verdicts.py": {
+        "bytes": 5541,
+        "sha256": "1bc985b2fed3e5358d909a18d2a04c23084d13aa12341d71a79c96529d8f113c"
+      }
     }
   },
   "processor": {
@@ -227,6 +359,15 @@
       }
     }
   },
+  "spec": {
+    "preregistration": {
+      "bytes": 11689,
+      "committed_to_repo": false,
+      "lines": 129,
+      "reason": "header names model identifiers; repository artifacts must not carry them",
+      "sha256": "b9aa7d5a6a798d37adc2d8402157707495b128b0b9d332ab4692713cf278272d"
+    }
+  },
   "stimuli": {
     "crop_resize": "center square crop (min side), resize to 512x512 with PIL LANCZOS, RGB uint8",
     "font": "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -247,6 +388,44 @@
     "01_stimuli": 135.0,
     "02_conditions_and_tint": 424.8,
     "03_extract_features": 7308.3,
-    "04_checks": 16.0
+    "04_checks": 16.0,
+    "05_fit": 4245.5,
+    "06_report": 0.9
+  },
+  "verdicts": {
+    "section9": {
+      "V2a": {
+        "met": false,
+        "n_include_zero": 0,
+        "n_total": 18
+      },
+      "V2b": {
+        "met": false,
+        "p1_met": false,
+        "p1_seed_mean_train_cos_cv_c": {
+          "256M_to_500M": 0.5978394656458154,
+          "500M_to_256M": 0.6348842399527582
+        },
+        "p2_max_over_c_seedmean": 0.2709547674095408,
+        "p2_met": false,
+        "p3_met": true
+      },
+      "V2c": {
+        "met": false
+      },
+      "replication_self_bridge_ge_0_9": {
+        "met_at_cv_c": true,
+        "values": {
+          "256M_to_256M": [
+            0.9816573950293318,
+            0.9816573950293318
+          ],
+          "500M_to_500M": [
+            0.9569944479937526,
+            0.9569944479937526
+          ]
+        }
+      }
+    }
   }
 }

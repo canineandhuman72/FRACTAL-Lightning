@@ -48,3 +48,11 @@ feature extraction for both models over the 5,608 images takes about 2.5 hours; 
 4b. `test_numerics.py`: 14 self-tests of the fitting code (closed forms, truncation, folds, derangements); no model needed.
 5. `05_fit.py`: ridge, PCR and Procrustes; grouped cross-validation; test metrics; shuffled-pairing nulls; bootstrap.
 6. `06_report.py`: `results/summary.md` (Section 9 verdicts), `receipt.json` hashes, `scripts/all_scripts.txt`.
+
+## Results
+
+- `results/summary.md`: run record, checks, every condition's table, and the Section 9 verdicts. It starts with the
+  moving-dot warning.
+- `results/fits.csv`: 1,152 rows, one per condition, seed, direction, method, setting and null flag.
+- `python scripts/verify_verdicts.py`: recomputes every verdict from the CSVs and checks them against stage 06.
+- Interpretation choices and the verdict readings are in `DEVIATIONS.md`.

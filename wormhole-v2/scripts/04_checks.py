@@ -20,8 +20,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (CHECKS_DIR, FEAT_DIR, IMG_DIR, MANIFEST_DIR, MODELS, MODEL_NAMES, N_TOKENS, PRE_DIR,  # noqa: E402
-                    PRE_TOKENS, PRE_DIM, StageLog, read_csv, seed_everything, sha256_array, update_receipt,
-                    update_receipt_key, write_csv)
+                    PRE_TOKENS, PRE_DIM, StageLog, read_csv, seed_everything, sha256_array, update_receipt_key,
+                    write_csv)
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402

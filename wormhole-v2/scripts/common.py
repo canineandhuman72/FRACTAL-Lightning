@@ -20,6 +20,7 @@ import numpy as np
 SEED = 20261201
 
 ROOT = Path(__file__).resolve().parent.parent        # .../wormhole-v2
+SCRIPTS_DIR = ROOT / "scripts"
 DATA_DIR = ROOT / "data"                              # git-ignored: COCO zip, PNG stimuli, feature caches, logs
 IMG_DIR = DATA_DIR / "images"                         # <sha256>.png  (lossless 512x512 RGB)
 FEAT_DIR = DATA_DIR / "features"                      # features/<model>/<sha256>.npz  key "post": (64, D) float16

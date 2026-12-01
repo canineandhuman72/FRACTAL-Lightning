@@ -9,13 +9,11 @@ from __future__ import annotations
 
 import sys
 import time
-from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (CHECKS_DIR, DATA_DIR, MANIFEST_DIR, RESULTS_DIR, ROOT, PCR_K, RIDGE_C, StageLog,  # noqa: E402
-                    read_csv, seed_everything, sha256_file, update_receipt, update_receipt_key, write_csv,
-                    RECEIPT_PATH, SCRIPTS_DIR)
+                    read_csv, seed_everything, sha256_file, update_receipt_key, RECEIPT_PATH, SCRIPTS_DIR)
 
 LOG = StageLog("06_report")
 DIRS = ("256M_to_500M", "500M_to_256M")
@@ -48,7 +46,6 @@ def main() -> None:
     fits = read_csv(RESULTS_DIR / "fits.csv")
     margins = read_csv(RESULTS_DIR / "null_margins.csv")
     cvs = read_csv(RESULTS_DIR / "cv_choices.csv")
-    spectra = read_csv(RESULTS_DIR / "spectra.csv")
     rec = __import__("json").loads(RECEIPT_PATH.read_text(encoding="utf-8"))
     mdot = rec["checks"]["moving_dot"]
     enc = rec["encoder_check"]
@@ -89,7 +86,7 @@ def main() -> None:
           f"{fmt(mdot['accuracy_256M_argmax_equals_cell'], 4)}, 500M "
           f"{fmt(mdot['accuracy_500M_argmax_equals_cell'], 4)}. The per-token map assumes matching token positions, "
           "so this weakens every cross-model result below. The run continued as Section 7 requires. "
-          "See checks/moving_dot.csv and the notes in section 10.")
+          "See checks/moving_dot.csv and checks/moving_dot_diagnostics.txt.")
         W("")
     W("# Preregistered run: what limits the SmolVLM cross-model bridge (V2a / V2b / V2c)")
     W("")
@@ -404,6 +401,7 @@ def main() -> None:
     W("- Bootstrap: 2,000 resamples of the 200 test scenes, shared across all fits; 95% percentile intervals.")
     W("- Breakdowns by palette, strength and test domain are in `results/breakdown_palette_strength_domain.csv`.")
     W("- Spectra and participation ratios: `results/spectra.csv`.")
+    W("- Moving-dot diagnostics: `checks/moving_dot_diagnostics.txt`.")
     W("")
     summary_path = RESULTS_DIR / "summary.md"
     summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")

@@ -134,4 +134,32 @@ Nothing in Section 9 was edited. No verdict was adjusted to fit a different read
 
 ## Results-dependent notes
 
-_Added after the run; see the entries below._
+These record where a verdict depends on a reading of the spec, and how far each reading moves the result.
+Values are from `results/summary.md`; each can be recomputed with `scripts/verify_verdicts.py`.
+
+A. **Predicate 1 depends on which penalty is read.** Read at each seed's CV-chosen c (c = 20 in every seed), the
+   training cosine is 0.5978 and 0.6349 (seed means), so predicate 1 is not met. Read at c = 0.02, it is 0.9163 and
+   0.9502, so predicate 1 would be met. The overall V2b verdict does not depend on this, because predicate 2 fails
+   under either reading (item B).
+
+B. **Predicate 2 fails under every reading considered.** Every ridge penalty in condition A has a seed-mean held-out contrast above
+   0.10. The smallest is 0.1379 (256M to 500M at c = 100), and the chosen c = 20 gives 0.1980 and 0.2155.
+
+C. **Predicate 3's comparison.** A's best is a ridge fit at c = 2 in both directions (0.2504 and 0.2710). A ridge-only
+   reading therefore gives the same comparison. Condition C at N = 1,000 uses c = 0.2 in both directions. Its held-out
+   contrast is 0.3367 and 0.3422, and its margin interval excludes 0 in both.
+
+D. **V2c is close in one direction, and not met under either reading considered** (best c on the grid, or the CV-chosen c). The best-c gap is 0.0827 (256M to 500M) and 0.0969
+   (500M to 256M), against a threshold of 0.10. At the CV-chosen c = 20 the gaps are 0.030 and 0.041.
+
+E. **The replication check uses c = 0.02.** Every self-bridge seed chose c = 0.02, which is also the best c on the grid.
+   The self-bridge contrasts are 0.9817 (256M) and 0.9570 (500M), both at or above the 0.9 threshold.
+
+F. **The cross-model comparison with the earlier run is not like-for-like.** At c = 0.02 our condition-A cross-model
+   contrast is 0.1678 (256M to 500M) and 0.1741 (500M to 256M). The earlier run reported 0.055 and 0.052. The self-bridges
+   reproduce the earlier run closely. The stimuli and test scenes differ, as Section 9 notes, so this run does not
+   establish the cause of the gap. The value is reported, not adjusted.
+
+G. **Token alignment caveat for 500M.** The moving-dot check gives 56.25% agreement (threshold 90%), so the per-token map's
+   alignment assumption is not verified for 500M. Every cross-model result above carries this caveat. Diagnostics are in
+   `checks/moving_dot_diagnostics.txt`.

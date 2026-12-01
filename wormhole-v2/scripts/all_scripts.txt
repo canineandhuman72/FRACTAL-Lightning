@@ -1,0 +1,2258 @@
+===== scripts/00_env_and_models.py =====
+#!/usr/bin/env python3
+"""Stage 00: environment record, model commit resolution, pinned downloads, installed-source check,
+and the Section 7 encoder comparison (SHA-256 of every vision-encoder tensor, by parameter name).
+
+Outputs: receipt.json [environment, models, processor, encoder_check], checks/encoder_hash.csv,
+checks/installed_source_check.txt.
+"""
+from __future__ import annotations
+
+import hashlib
+import inspect
+import os
+import platform
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (CHECKS_DIR, MODELS, MODEL_NAMES, SEED, StageLog, seed_everything,  # noqa: E402
+                    update_receipt, update_receipt_key, write_csv, sha256_file)
+
+import numpy as np  # noqa: E402
+import PIL  # noqa: E402
+import safetensors  # noqa: E402
+import torch  # noqa: E402
+import transformers  # noqa: E402
+import huggingface_hub  # noqa: E402
+from huggingface_hub import model_info, snapshot_download  # noqa: E402
+from safetensors import safe_open  # noqa: E402
+from transformers import AutoImageProcessor  # noqa: E402
+
+LOG = StageLog("00_env_and_models")
+VISION_PREFIX = "model.vision_model."
+PROC_KW = dict(do_image_splitting=False, size={"longest_edge": 512}, max_image_size={"longest_edge": 512})
+
+
+def cpu_model() -> str:
+    try:
+        for line in open("/proc/cpuinfo", encoding="utf-8"):
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or "unknown"
+
+
+def mem_gib() -> float:
+    try:
+        for line in open("/proc/meminfo", encoding="utf-8"):
+            if line.startswith("MemTotal"):
+                return round(int(line.split()[1]) / 1024 / 1024, 2)
+    except OSError:
+        pass
+    return float("nan")
+
+
+def tensor_sha256(t: torch.Tensor) -> str:
+    """Hash of the stored bytes. bfloat16 is viewed as int16 (same element size) so no value is re-rounded."""
+    t = t.contiguous()
+    raw = t.view(torch.int16).numpy().tobytes() if t.dtype == torch.bfloat16 else t.numpy().tobytes()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def source_check_text() -> str:
+    import transformers.models.idefics3.modeling_idefics3 as M
+    parts = [
+        f"transformers {transformers.__version__}  module {M.__file__}",
+        "",
+        "### Idefics3ForConditionalGeneration.get_image_features (returns vision output + connector output)",
+        inspect.getsource(M.Idefics3ForConditionalGeneration.get_image_features),
+        "### Idefics3Model.get_image_features (pooler_output = connector output, split per sample)",
+        inspect.getsource(M.Idefics3Model.get_image_features),
+        "### Idefics3Connector (pixel_shuffle then modality projection)",
+        inspect.getsource(M.Idefics3Connector),
+    ]
+    try:
+        from transformers.models.idefics3 import image_processing_pil_idefics3 as P
+        cls = P.Idefics3ImageProcessorPil
+        for name in ("_preprocess", "preprocess"):
+            if name in cls.__dict__:
+                parts += [f"### {cls.__name__}.{name} (square step when do_image_splitting is False)",
+                          inspect.getsource(cls.__dict__[name])]
+                break
+    except Exception as e:  # recorded, not fatal: the processor's behaviour is also asserted in stage 03
+        parts.append(f"(could not read processor source: {type(e).__name__}: {e})")
+    return "\n".join(parts) + "\n"
+
+
+def main() -> None:
+    t0 = time.time()
+    seed_everything()
+    torch.set_num_threads(os.cpu_count() or 4)
+    CHECKS_DIR.mkdir(parents=True, exist_ok=True)
+
+    env = {
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "cpu_model": cpu_model(),
+        "logical_cpus": os.cpu_count(),
+        "ram_gib": mem_gib(),
+        "gpu": "none (no CUDA device; CPU float32 per Section 2)",
+        "device": "cpu",
+        "forward_dtype": "float32",
+        "torch_threads": torch.get_num_threads(),
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "huggingface_hub": huggingface_hub.__version__,
+        "safetensors": safetensors.__version__,
+        "numpy": np.__version__,
+        "pillow": PIL.__version__,
+        "seed": SEED,
+    }
+    LOG(f"environment: {env}")
+    update_receipt("environment", env)
+
+    # ---- resolve current commit SHAs and assert they match the pinned values used everywhere else
+    models_rec = {}
+    for name in MODEL_NAMES:
+        m = MODELS[name]
+        info = model_info(m["repo"])
+        assert info.sha == m["sha"], f"{m['repo']}: hub sha {info.sha} != pinned {m['sha']}"
+        local = Path(snapshot_download(
+            m["repo"], revision=m["sha"],
+            allow_patterns=["config.json", "model.safetensors", "preprocessor_config.json", "processor_config.json"]))
+        weights = local / "model.safetensors"
+        models_rec[name] = {
+            "repo": m["repo"], "revision_sha": info.sha, "resolved_by": "huggingface_hub.model_info(...).sha",
+            "model_safetensors_bytes": weights.stat().st_size,
+            "model_safetensors_sha256": sha256_file(weights),
+            "text_dim": m["text_dim"],
+        }
+        LOG(f"{name}: {m['repo']} @ {info.sha}  weights {weights.stat().st_size / 1e6:.1f} MB")
+    update_receipt("models", models_rec)
+
+    # ---- installed-source check (Section 3: read the installed library, do not rely on memory)
+    src = source_check_text()
+    (CHECKS_DIR / "installed_source_check.txt").write_text(src, encoding="utf-8")
+    LOG("wrote checks/installed_source_check.txt")
+
+    # ---- processor: image splitting off, longest edge 512 (see stage 03 for the per-image assertion)
+    proc_rec = {}
+    for name in MODEL_NAMES:
+        m = MODELS[name]
+        proc = AutoImageProcessor.from_pretrained(m["repo"], revision=m["sha"], **PROC_KW)
+        proc_rec[name] = {"class": type(proc).__name__, "do_image_splitting": False,
+                          "size": PROC_KW["size"], "max_image_size": PROC_KW["max_image_size"]}
+        LOG(f"{name} processor: {type(proc).__name__}")
+    update_receipt("processor", proc_rec)
+
+    # ---- Section 7 encoder comparison: SHA-256 of every tensor in each vision encoder, by name
+    tensors = {}
+    values = {}          # float32 copies, used only for the relative-difference summary below
+    prefixes = {}
+    for name in MODEL_NAMES:
+        path = Path(snapshot_download(MODELS[name]["repo"], revision=MODELS[name]["sha"],
+                                      allow_patterns=["model.safetensors"])) / "model.safetensors"
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            keys = list(f.keys())
+            top = sorted({".".join(k.split(".")[:2]) for k in keys})
+            prefixes[name] = top
+            vis = [k for k in keys if k.startswith(VISION_PREFIX)]
+            info = {}
+            values[name] = {}
+            for k in vis:
+                t = f.get_tensor(k)
+                info[k] = {"shape": tuple(t.shape), "dtype": str(t.dtype).replace("torch.", ""),
+                           "sha256": tensor_sha256(t)}
+                values[name][k] = t.float().clone()
+            tensors[name] = info
+        LOG(f"{name}: {len(keys)} tensors total, {len(vis)} under '{VISION_PREFIX}'; top prefixes {top}")
+    assert all(len(tensors[n]) > 0 for n in MODEL_NAMES), "no vision-encoder tensors found; check VISION_PREFIX"
+
+    names = sorted(set(tensors["256M"]) | set(tensors["500M"]))
+    rows = []
+    for k in names:
+        a, b = tensors["256M"].get(k), tensors["500M"].get(k)
+        rel = ""
+        if a is not None and b is not None and a["shape"] == b["shape"]:
+            va, vb = values["256M"][k], values["500M"][k]
+            rel = float((va - vb).norm() / va.norm()) if float(va.norm()) > 0 else float("nan")
+        rows.append({
+            "parameter": k,
+            "in_256M": a is not None, "in_500M": b is not None,
+            "shape_256M": "" if a is None else str(a["shape"]), "shape_500M": "" if b is None else str(b["shape"]),
+            "dtype_256M": "" if a is None else a["dtype"], "dtype_500M": "" if b is None else b["dtype"],
+            "sha256_256M": "" if a is None else a["sha256"], "sha256_500M": "" if b is None else b["sha256"],
+            "shape_match": a is not None and b is not None and a["shape"] == b["shape"],
+            "hash_match": a is not None and b is not None and a["sha256"] == b["sha256"],
+            "relative_l2_diff_256M_vs_500M": rel,
+        })
+    write_csv(CHECKS_DIR / "encoder_hash.csv", rows)
+
+    both = [r for r in rows if r["in_256M"] and r["in_500M"]]
+    rels = np.array([r["relative_l2_diff_256M_vs_500M"] for r in both], dtype=np.float64)
+    enc = {
+        "vision_prefix": VISION_PREFIX,
+        "top_level_prefixes": prefixes,
+        "n_vision_tensors_256M": len(tensors["256M"]),
+        "n_vision_tensors_500M": len(tensors["500M"]),
+        "n_names_in_both": len(both),
+        "n_names_matching_shape": sum(r["shape_match"] for r in both),
+        "n_names_identical_hash": sum(r["hash_match"] for r in both),
+        "all_tensors_identical": (len(both) == len(tensors["256M"]) == len(tensors["500M"])
+                                  and all(r["hash_match"] for r in both)),
+        "hash_method": "SHA-256 of stored tensor bytes (bfloat16 viewed as int16)",
+        "relative_l2_diff_256M_vs_500M": {
+            "median": float(np.median(rels)), "min": float(np.min(rels)), "max": float(np.max(rels)),
+            "definition": "||W_256M - W_500M||_2 / ||W_256M||_2 per tensor (float32 values)"},
+    }
+    LOG(f"encoder check: {enc['n_names_in_both']} names in both, {enc['n_names_matching_shape']} shape-match, "
+        f"{enc['n_names_identical_hash']} identical hashes, all identical = {enc['all_tensors_identical']}")
+    update_receipt("encoder_check", enc)
+    update_receipt_key("timing_s", "00_env_and_models", round(time.time() - t0, 1))
+    LOG("stage 00 done")
+
+
+if __name__ == "__main__":
+    main()
+
+===== scripts/01_stimuli.py =====
+#!/usr/bin/env python3
+"""Stage 01: base scenes (Section 4).
+
+- 1,250 COCO 2017 val photos (seeded sample), center-cropped to square, resized to 512 with LANCZOS.
+- 150 synthetic interface images and 150 synthetic line-art images, drawn with PIL from seeded RNGs.
+- Scene-level split: test = 200 scenes (160 photo, 20 interface, 20 line-art); pool = the other 1,350.
+
+Outputs: manifests/scenes.csv, data/images/<sha256>.png (base scenes), receipt.json [stimuli, coco].
+Images stay in data/ (git-ignored). Research use only, per Section 4.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (DATA_DIR, IMG_DIR, MANIFEST_DIR, StageLog, rng_for, seed_everything,  # noqa: E402
+                    sha256_array, sha256_file, update_receipt, update_receipt_key, write_csv)
+
+import numpy as np  # noqa: E402
+from PIL import Image, ImageDraw, ImageFont  # noqa: E402
+
+LOG = StageLog("01_stimuli")
+COCO_URL = "http://images.cocodataset.org/zips/val2017.zip"
+COCO_DIR = DATA_DIR / "coco"
+COCO_ZIP = COCO_DIR / "val2017.zip"
+PHOTO_DIR = COCO_DIR / "selected"
+N_PHOTOS, N_UI, N_LINE = 1250, 150, 150
+TEST_COUNTS = {"photo": 160, "interface": 20, "line": 20}
+FONT_CANDIDATES = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                   "/usr/share/fonts/dejavu/DejaVuSans.ttf"]
+WORDS = ["Submit", "Cancel", "Settings", "Search", "Log in", "Next", "Save", "Profile", "Help", "Menu",
+         "Home", "Open", "Close", "Continue", "Download", "Share", "Edit", "Delete", "Account", "Inbox",
+         "Cart", "Checkout", "Sign up", "Back", "Filter", "Refresh", "Upload", "Details"]
+
+
+def download_coco() -> None:
+    COCO_DIR.mkdir(parents=True, exist_ok=True)
+    if COCO_ZIP.exists() and COCO_ZIP.stat().st_size > 700_000_000:
+        LOG(f"COCO zip present: {COCO_ZIP.stat().st_size / 1e6:.1f} MB")
+        return
+    tmp = COCO_ZIP.with_name("val2017.zip.part")
+    LOG(f"downloading {COCO_URL}")
+    req = urllib.request.Request(COCO_URL, headers={"User-Agent": "wormhole-v2-research/1.0"})
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            f.write(chunk)
+    os.replace(tmp, COCO_ZIP)
+    LOG(f"downloaded {COCO_ZIP.stat().st_size / 1e6:.1f} MB in {time.time() - t0:.0f}s")
+
+
+def compose_square(im: Image.Image) -> np.ndarray:
+    """Section 3/4: center-crop to square, then resize to 512 x 512 with LANCZOS, RGB."""
+    im = im.convert("RGB")
+    w, h = im.size
+    s = min(w, h)
+    left, top = (w - s) // 2, (h - s) // 2
+    im = im.crop((left, top, left + s, top + s)).resize((512, 512), Image.Resampling.LANCZOS)
+    return np.asarray(im, dtype=np.uint8)
+
+
+def pick_font():
+    for p in FONT_CANDIDATES:
+        if Path(p).exists():
+            return p, lambda size: ImageFont.truetype(p, size)
+    return "PIL default (ImageFont.load_default)", lambda size: ImageFont.load_default(size=size)
+
+
+def pt(rng) -> tuple[int, int]:
+    return int(rng.integers(8, 504)), int(rng.integers(8, 504))
+
+
+def draw_interface(i: int, font_of) -> np.ndarray:
+    rng = rng_for("interface", i)
+    dark = bool(rng.integers(0, 2))
+    bg = tuple(int(v) for v in (rng.integers(18, 70, 3) if dark else rng.integers(200, 256, 3)))
+    img = Image.new("RGB", (512, 512), bg)
+    d = ImageDraw.Draw(img)
+    ink = (240, 240, 240) if dark else (30, 30, 30)
+    n_rect = int(rng.integers(3, 9))                        # 3..8 cards and buttons
+    for _ in range(n_rect):
+        is_button = bool(rng.integers(0, 2))
+        w = int(rng.integers(90, 260))
+        h = int(rng.integers(30, 70)) if is_button else int(rng.integers(70, 180))
+        x0 = int(rng.integers(10, 512 - w - 10))
+        y0 = int(rng.integers(10, 512 - h - 10))
+        box = [x0, y0, x0 + w, y0 + h]
+        if is_button:
+            fill = tuple(int(v) for v in rng.integers(40, 256, 3))
+            d.rounded_rectangle(box, radius=10, fill=fill)
+            label = WORDS[int(rng.integers(len(WORDS)))]
+            font = font_of(20)
+            tw = d.textlength(label, font=font)
+            lum = 0.299 * fill[0] + 0.587 * fill[1] + 0.114 * fill[2]
+            d.text((x0 + (w - tw) / 2, y0 + h / 2 - 11), label,
+                   fill=(255, 255, 255) if lum < 140 else (20, 20, 20), font=font)
+        else:
+            card_fill = (255, 255, 255) if not dark else (45, 45, 52)
+            d.rounded_rectangle(box, radius=12, fill=card_fill, outline=(160, 160, 160), width=2)
+            d.text((x0 + 14, y0 + 12), WORDS[int(rng.integers(len(WORDS)))], fill=ink, font=font_of(18))
+    for _ in range(int(rng.integers(1, 4))):                # short text strings
+        d.text(pt(rng), WORDS[int(rng.integers(len(WORDS)))], fill=ink, font=font_of(int(rng.integers(14, 26))))
+    for _ in range(int(rng.integers(0, 3))):                # a few circles
+        cx, cy = pt(rng)
+        r = int(rng.integers(15, 45))
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=tuple(int(v) for v in rng.integers(60, 256, 3)))
+    for _ in range(int(rng.integers(0, 3))):                # a few triangles
+        pts = [pt(rng) for _ in range(3)]
+        d.polygon(pts, fill=tuple(int(v) for v in rng.integers(60, 256, 3)))
+    return np.asarray(img, dtype=np.uint8)
+
+
+def draw_lineart(i: int) -> np.ndarray:
+    rng = rng_for("lineart", i)
+    img = Image.new("RGB", (512, 512), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    black = (0, 0, 0)
+    for _ in range(int(rng.integers(5, 16))):              # 5..15 strokes and shapes
+        kind = int(rng.integers(0, 4))                     # 0 line, 1 arc, 2 open polyline, 3 closed polygon
+        w = int(rng.integers(3, 9))
+        if kind == 0:
+            d.line([pt(rng), pt(rng)], fill=black, width=w)
+        elif kind == 1:
+            (ax, ay), (bx, by) = pt(rng), pt(rng)
+            bbox = [min(ax, bx), min(ay, by), max(ax, bx) + 1, max(ay, by) + 1]
+            start = float(rng.uniform(0, 360))
+            d.arc(bbox, start, start + float(rng.uniform(60, 300)), fill=black, width=w)
+        elif kind == 2:
+            pts = [pt(rng) for _ in range(int(rng.integers(3, 7)))]
+            d.line(pts, fill=black, width=w, joint="curve")
+        else:
+            pts = [pt(rng) for _ in range(int(rng.integers(3, 7)))]
+            d.line(pts + [pts[0]], fill=black, width=w, joint="curve")
+    return np.asarray(img, dtype=np.uint8)
+
+
+def main() -> None:
+    t0 = time.time()
+    seed_everything()
+    download_coco()
+    with zipfile.ZipFile(COCO_ZIP) as z:
+        names = sorted(n for n in z.namelist() if n.startswith("val2017/") and n.endswith(".jpg"))
+        assert len(names) == 5000, f"expected 5000 val2017 jpgs, found {len(names)}"
+        sel_idx = np.sort(rng_for("photo_sample").choice(len(names), size=N_PHOTOS, replace=False))
+        selected = [names[i] for i in sel_idx]
+        PHOTO_DIR.mkdir(parents=True, exist_ok=True)
+        for n in selected:
+            out = PHOTO_DIR / Path(n).name
+            if not out.exists():
+                out.write_bytes(z.read(n))
+    LOG(f"COCO val2017: 5000 jpgs; selected {len(selected)} with seed; first {selected[0]}")
+
+    font_name, font_of = pick_font()
+    LOG(f"font for synthetic text: {font_name}")
+
+    scenes = []   # dicts for scenes.csv
+    IMG_DIR.mkdir(parents=True, exist_ok=True)
+
+    def save_base(arr: np.ndarray) -> str:
+        sha = sha256_array(arr)
+        p = IMG_DIR / f"{sha}.png"
+        if not p.exists():
+            Image.fromarray(arr, "RGB").save(p, format="PNG", compress_level=6)
+        back = np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
+        assert sha256_array(back) == sha, "PNG round-trip changed pixels"
+        return sha
+
+    for n in selected:
+        coco_id = int(Path(n).stem)
+        with Image.open(PHOTO_DIR / Path(n).name) as im:
+            arr = compose_square(im)
+            w, h = im.size
+        scenes.append({"scene_id": f"photo_{coco_id:012d}", "domain": "photo", "split": "",
+                       "source": f"COCO val2017 {Path(n).name} (original {w}x{h})",
+                       "base_sha256": save_base(arr), "width": 512, "height": 512})
+    for i in range(N_UI):
+        arr = draw_interface(i, font_of)
+        scenes.append({"scene_id": f"ui_{i:03d}", "domain": "interface", "split": "",
+                       "source": f"synthetic interface, rng_for('interface', {i})",
+                       "base_sha256": save_base(arr), "width": 512, "height": 512})
+    for i in range(N_LINE):
+        arr = draw_lineart(i)
+        scenes.append({"scene_id": f"line_{i:03d}", "domain": "line", "split": "",
+                       "source": f"synthetic line-art, rng_for('lineart', {i})",
+                       "base_sha256": save_base(arr), "width": 512, "height": 512})
+    assert len(scenes) == 1550, len(scenes)
+    assert len({s["scene_id"] for s in scenes}) == 1550
+    assert len({s["base_sha256"] for s in scenes}) == 1550, "duplicate base images"
+
+    # scene-level split (Section 4): test first, then pool. Split is drawn per domain from a seeded permutation.
+    for dom in ("photo", "interface", "line"):
+        ids = [s for s in scenes if s["domain"] == dom]
+        perm = rng_for("split", dom).permutation(len(ids))
+        n_test = TEST_COUNTS[dom]
+        for rank, j in enumerate(perm):
+            ids[j]["split"] = "test" if rank < n_test else "pool"
+
+    counts = {}
+    for dom in ("photo", "interface", "line"):
+        for sp in ("test", "pool"):
+            counts[f"{dom}_{sp}"] = sum(1 for s in scenes if s["domain"] == dom and s["split"] == sp)
+    assert counts == {"photo_test": 160, "photo_pool": 1090, "interface_test": 20, "interface_pool": 130,
+                      "line_test": 20, "line_pool": 130}, counts
+    assert sum(1 for s in scenes if s["split"] == "test") == 200
+
+    write_csv(MANIFEST_DIR / "scenes.csv", scenes,
+              ["scene_id", "domain", "split", "source", "base_sha256", "width", "height"])
+    LOG(f"scenes: 1550 base scenes; split counts {counts}")
+    update_receipt("stimuli", {
+        "n_scenes": 1550, "split_counts": counts, "font": font_name,
+        "photo_sampling": "numpy default_rng(SeedSequence([20261201, crc32('photo_sample')])).choice(5000, 1250, replace=False)",
+        "crop_resize": "center square crop (min side), resize to 512x512 with PIL LANCZOS, RGB uint8",
+        "hash": "SHA-256 of raw uint8 (512,512,3) C-order buffer",
+    })
+    update_receipt("coco", {"url": COCO_URL, "zip_bytes": COCO_ZIP.stat().st_size,
+                            "zip_sha256": sha256_file(COCO_ZIP), "n_val2017_images": 5000,
+                            "n_selected": len(selected), "use": "research only; images kept local (data/, git-ignored)"})
+    update_receipt_key("timing_s", "01_stimuli", round(time.time() - t0, 1))
+    LOG("stage 01 done")
+
+
+if __name__ == "__main__":
+    main()
+
+===== scripts/02_conditions_and_tint.py =====
+#!/usr/bin/env python3
+"""Stage 02: calibration conditions (Section 5), the shared test set (Section 4), tinting (Section 4),
+and the moving-dot / blank images used by the Section 7 check.
+
+Outputs: manifests/conditions.csv (one row per unit, with balance counts),
+manifests/records.csv (one row per record), manifests/images.csv (one row per image to encode),
+data/images/<sha256>.png (gray, tinted, moving-dot, blank).
+
+Design notes (interpretations are also listed in DEVIATIONS.md):
+- A: seeds 1..5 use disjoint pairs of photo scenes (10 distinct scenes); all 12 variants per scene.
+- B and C: scenes are drawn per (condition, seed) from the training pool with domain counts allocated
+  in proportion to the pool (largest-remainder rounding, ties to photo, then interface, then line).
+- B: a seeded permutation P of the 12 variants is repeated twice (24 slots); scene i takes slots
+  [i*v, (i+1)*v) with v = 24/S, so every variant appears exactly twice in each condition-seed.
+- C: scene i takes variant P[i mod 12] for a seeded permutation P, so variants rotate evenly.
+"""
+from __future__ import annotations
+
+import sys
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (BOXES, DOMAINS, IMG_DIR, MANIFEST_DIR, PATTERNS, TINT_PALETTES, VARIANTS,  # noqa: E402
+                    TEST_VARIANTS, StageLog, fill_boxes, gray_image, read_csv, rng_for, sha256_array,
+                    seed_everything, update_receipt, update_receipt_key, variant_key, write_csv)
+
+import numpy as np  # noqa: E402
+from PIL import Image, ImageDraw  # noqa: E402
+
+LOG = StageLog("02_conditions_and_tint")
+N_TRAIN_VARIANTS_PER_A = 12
+
+
+def allocate(n: int, pool: dict[str, int]) -> dict[str, int]:
+    """Largest-remainder proportional allocation of n scenes across domains. Ties: photo, interface, line."""
+    total = sum(pool.values())
+    quota = {d: n * pool[d] / total for d in DOMAINS}
+    base = {d: int(np.floor(quota[d])) for d in DOMAINS}
+    rem = n - sum(base.values())
+    order = sorted(DOMAINS, key=lambda d: (-(quota[d] - base[d]), DOMAINS.index(d)))
+    for d in order[:rem]:
+        base[d] += 1
+    assert sum(base.values()) == n
+    return base
+
+
+def draw_scenes(counts: dict[str, int], pool_by_dom: dict[str, list[str]], tags: tuple) -> list[str]:
+    rng = rng_for(*tags)
+    chosen = []
+    for d in DOMAINS:
+        k = counts[d]
+        if k:
+            idx = rng.choice(len(pool_by_dom[d]), size=k, replace=False)
+            chosen += [pool_by_dom[d][i] for i in idx]
+    order = rng.permutation(len(chosen))
+    return [chosen[i] for i in order]
+
+
+def moving_dot(row: int, col: int) -> np.ndarray:
+    img = Image.new("RGB", (512, 512), (255, 255, 255))
+    cx, cy = col * 64 + 32, row * 64 + 32
+    ImageDraw.Draw(img).ellipse([cx - 24, cy - 24, cx + 24, cy + 24], fill=(0, 0, 0))
+    return np.asarray(img, dtype=np.uint8)
+
+
+def main() -> None:
+    t0 = time.time()
+    seed_everything()
+    scenes = read_csv(MANIFEST_DIR / "scenes.csv")
+    by_id = {s["scene_id"]: s for s in scenes}
+    pool_by_dom = {d: sorted(s["scene_id"] for s in scenes if s["domain"] == d and s["split"] == "pool")
+                   for d in DOMAINS}
+    test_by_dom = {d: sorted(s["scene_id"] for s in scenes if s["domain"] == d and s["split"] == "test")
+                   for d in DOMAINS}
+    pool_counts = {d: len(v) for d, v in pool_by_dom.items()}
+    assert pool_counts == {"photo": 1090, "interface": 130, "line": 130}, pool_counts
+    test_scene_ids = sorted(sid for d in DOMAINS for sid in test_by_dom[d])
+    assert len(test_scene_ids) == 200
+
+    # ------------------------------------------------------------------ design
+    units = []   # dicts: unit, condition, seed, param, role, scenes(list), records(list of (scene, variant))
+
+    photo_pool = pool_by_dom["photo"]
+    perm = rng_for("A").permutation(len(photo_pool))
+    for k in range(5):
+        seed = k + 1
+        s1, s2 = photo_pool[perm[2 * k]], photo_pool[perm[2 * k + 1]]
+        recs = [(s, v) for s in (s1, s2) for v in VARIANTS]
+        units.append(dict(unit=f"A_s{seed}", condition="A", seed=seed, param="", role="train",
+                          scenes=[s1, s2], records=recs))
+
+    for S in (6, 12, 24):
+        counts = allocate(S, pool_counts)
+        v_per = 24 // S
+        assert v_per * S == 24
+        for seed in range(1, 6):
+            scenes_u = draw_scenes(counts, pool_by_dom, ("B", S, seed))
+            P = rng_for("Bvar", S, seed).permutation(len(VARIANTS))
+            R = [int(x) for x in P] + [int(x) for x in P]
+            recs = []
+            for i, s in enumerate(scenes_u):
+                for j in range(v_per):
+                    recs.append((s, VARIANTS[R[i * v_per + j]]))
+            units.append(dict(unit=f"B_S{S}_s{seed}", condition=f"B_S{S}", seed=seed, param=S, role="train",
+                              scenes=scenes_u, records=recs, domain_counts=counts))
+
+    for N, n_seeds in ((100, 3), (300, 3), (1000, 1)):
+        counts = allocate(N, pool_counts)
+        for seed in range(1, n_seeds + 1):
+            scenes_u = draw_scenes(counts, pool_by_dom, ("C", N, seed))
+            P = rng_for("Cvar", N, seed).permutation(len(VARIANTS))
+            recs = [(s, VARIANTS[int(P[i % len(VARIANTS)])]) for i, s in enumerate(scenes_u)]
+            units.append(dict(unit=f"C_N{N}_s{seed}", condition=f"C_N{N}", seed=seed, param=N, role="train",
+                              scenes=scenes_u, records=recs, domain_counts=counts))
+
+    test_recs = [(s, v) for s in test_scene_ids for v in TEST_VARIANTS]
+    units.append(dict(unit="TEST", condition="TEST", seed="", param="", role="test",
+                      scenes=test_scene_ids, records=test_recs))
+
+    # ------------------------------------------------------------------ structural assertions
+    train_scene_union = set()
+    for u in units:
+        if u["role"] != "train":
+            continue
+        train_scene_union |= set(u["scenes"])
+        assert len(set(u["scenes"])) == len(u["scenes"]), f"{u['unit']}: repeated scene"
+        assert all(by_id[s]["split"] == "pool" for s in u["scenes"]), f"{u['unit']}: non-pool scene"
+        per_scene = defaultdict(list)
+        for s, v in u["records"]:
+            per_scene[s].append(v)
+        assert all(len(set(vs)) == len(vs) for vs in per_scene.values()), f"{u['unit']}: repeated variant in scene"
+    assert not (train_scene_union & set(test_scene_ids)), "scene leakage between train pool and test"
+    for u in units:
+        if u["unit"].startswith("A_"):
+            assert all(by_id[s]["domain"] == "photo" for s in u["scenes"]), "A must use photos only"
+            assert len(u["records"]) == 24 and len(u["scenes"]) == 2
+        if u["unit"].startswith("B_"):
+            assert len(u["records"]) == 24, u["unit"]
+        if u["unit"].startswith("C_"):
+            assert len(u["records"]) == u["param"], u["unit"]
+    a_scenes = [s for u in units if u["unit"].startswith("A_") for s in u["scenes"]]
+    assert len(set(a_scenes)) == 10, "A seeds must use 10 distinct photo scenes"
+    assert len(units) == 5 + 15 + 7 + 1, len(units)  # A: 5 seeds; B: 3 sizes x 5 seeds; C: 3 x 3 seeds + 1 x 1 seed; TEST
+
+    # ------------------------------------------------------------------ images
+    IMG_DIR.mkdir(parents=True, exist_ok=True)
+    base_cache = {}
+
+    def base_of(scene_id: str) -> np.ndarray:
+        if scene_id not in base_cache:
+            sha = by_id[scene_id]["base_sha256"]
+            arr = np.asarray(Image.open(IMG_DIR / f"{sha}.png").convert("RGB"), dtype=np.uint8)
+            assert sha256_array(arr) == sha, f"base image hash mismatch for {scene_id}"
+            base_cache[scene_id] = arr
+        return base_cache[scene_id]
+
+    images = {}   # sha -> dict(row)
+    units_using = defaultdict(set)
+
+    def store(arr: np.ndarray, meta: dict, unit: str) -> str:
+        sha = sha256_array(arr)
+        p = IMG_DIR / f"{sha}.png"
+        if not p.exists():
+            Image.fromarray(arr, "RGB").save(p, format="PNG", compress_level=6)
+        back = np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
+        assert sha256_array(back) == sha, "PNG round-trip changed pixels"
+        if sha not in images:
+            images[sha] = dict(sha256=sha, encode="1", **meta)
+        units_using[sha].add(unit)
+        return sha
+
+    all_scenes_needed = sorted(set(s for u in units for s in u["scenes"]))
+    gray_sha = {}
+    for sid in all_scenes_needed:
+        gray_sha[sid] = store(gray_image(base_of(sid)),
+                              dict(kind="gray", scene_id=sid, domain=by_id[sid]["domain"],
+                                   split=by_id[sid]["split"], pattern="", palette="gray", assignment=""),
+                              "")   # units are attached below, from the records that use this scene
+    LOG(f"gray images: {len(gray_sha)} scenes")
+
+    rec_rows = []
+    tinted_cache = {}
+    for u in units:
+        for rank, (sid, v) in enumerate(u["records"]):
+            pattern, palette, assignment = v
+            key = (sid, v)
+            if key not in tinted_cache:
+                arr = fill_boxes(base_of(sid), pattern, palette, assignment)
+                tinted_cache[key] = store(arr, dict(kind="tinted", scene_id=sid, domain=by_id[sid]["domain"],
+                                                    split=by_id[sid]["split"], pattern=pattern,
+                                                    palette=palette, assignment=assignment), u["unit"])
+            else:
+                units_using[tinted_cache[key]].add(u["unit"])
+            units_using[gray_sha[sid]].add(u["unit"])
+            rec_rows.append(dict(unit=u["unit"], role=u["role"], rank=rank, scene_id=sid,
+                                 domain=by_id[sid]["domain"], pattern=pattern, palette=palette,
+                                 assignment=assignment, variant_key=variant_key(v),
+                                 tinted_sha256=tinted_cache[key], gray_sha256=gray_sha[sid]))
+    LOG(f"tinted images: {len(tinted_cache)} unique (scene, variant) pairs; records: {len(rec_rows)}")
+
+    # moving-dot and blank images for the Section 7 check
+    dot_shas = []
+    for r in range(8):
+        for c in range(8):
+            sha = store(moving_dot(r, c), dict(kind="moving_dot", scene_id="", domain="", split="",
+                                               pattern="", palette="", assignment="", cell=r * 8 + c), "CHECK_MOVING_DOT")
+            dot_shas.append(sha)
+    blank = np.full((512, 512, 3), 255, dtype=np.uint8)
+    blank_sha = store(blank, dict(kind="blank", scene_id="", domain="", split="", pattern="", palette="",
+                                  assignment=""), "CHECK_MOVING_DOT")
+    for sha in dot_shas + [blank_sha]:
+        units_using[sha].add("CHECK_MOVING_DOT")
+
+    for sha, row in images.items():
+        row["units"] = ";".join(sorted(units_using[sha]))
+        row.setdefault("cell", "")
+    img_rows = sorted(images.values(), key=lambda r: (r["kind"], r["sha256"]))
+    img_fields = ["sha256", "kind", "encode", "scene_id", "domain", "split", "pattern", "palette",
+                  "assignment", "cell", "units"]
+    write_csv(MANIFEST_DIR / "images.csv", img_rows, img_fields)
+    write_csv(MANIFEST_DIR / "records.csv", rec_rows,
+              ["unit", "role", "rank", "scene_id", "domain", "pattern", "palette", "assignment",
+               "variant_key", "tinted_sha256", "gray_sha256"])
+
+    # ------------------------------------------------------------------ conditions table + balance
+    cond_rows = []
+    for u in units:
+        recs = [r for r in rec_rows if r["unit"] == u["unit"]]
+        pats = Counter(r["pattern"] for r in recs)
+        pals = Counter(r["palette"] for r in recs)
+        asg = Counter(str(r["assignment"]) for r in recs)
+        dom = Counter(r["domain"] for r in recs)
+        cond_rows.append(dict(
+            unit=u["unit"], condition=u["condition"], seed=u["seed"], param=u["param"], role=u["role"],
+            n_scenes=len(set(u["scenes"])), n_records=len(recs),
+            n_photo=dom.get("photo", 0), n_interface=dom.get("interface", 0), n_line=dom.get("line", 0),
+            n_uniform_0_5=pats.get("uniform_0.5", 0), n_uniform_1_0=pats.get("uniform_1.0", 0),
+            n_ramp_0_5=pats.get("ramp_0.5", 0), n_red_blue=pals.get("red_blue", 0),
+            n_yellow_purple=pals.get("yellow_purple", 0), n_assign0=asg.get("0", 0), n_assign1=asg.get("1", 0),
+            n_distinct_variants=len(set(r["variant_key"] for r in recs)),
+        ))
+    write_csv(MANIFEST_DIR / "conditions.csv", cond_rows)
+
+    n_units_train = sum(1 for u in units if u["role"] == "train")
+    rec_by_unit = Counter(r["unit"] for r in rec_rows)
+    summary = {
+        "n_units_train": n_units_train, "n_records_train_total": sum(rec_by_unit[u["unit"]] for u in units if u["role"] == "train"),
+        "n_records_test": rec_by_unit["TEST"], "n_test_scenes": 200,
+        "n_unique_train_scenes": len(train_scene_union), "n_gray_images": len(gray_sha),
+        "n_unique_tinted_images": len(tinted_cache), "n_moving_dot_images": 64, "n_blank_images": 1,
+        "n_images_to_encode_total": len(images),
+        "n_images_by_kind": dict(Counter(r["kind"] for r in img_rows)),
+        "tint_boxes": {k: list(v) for k, v in BOXES.items()}, "palettes_used": list(TINT_PALETTES),
+        "patterns": list(PATTERNS),
+    }
+    LOG(f"summary: {summary['n_images_to_encode_total']} images to encode "
+        f"({summary['n_images_by_kind']}); unique train scenes {summary['n_unique_train_scenes']}")
+    update_receipt("conditions_and_images", summary)
+    update_receipt_key("timing_s", "02_conditions_and_tint", round(time.time() - t0, 1))
+    LOG("stage 02 done")
+
+
+if __name__ == "__main__":
+    main()
+
+===== scripts/03_extract_features.py =====
+#!/usr/bin/env python3
+"""Stage 03: feature extraction for both SmolVLM models (Section 3).
+
+For every image in manifests/images.csv (encode == 1):
+  - the image is loaded from its PNG and its SHA-256 is checked against its name;
+  - the installed Idefics3 processor (image splitting off, longest edge 512) builds pixel_values;
+  - model.get_image_features() runs the vision encoder and connector exactly as the model's forward pass;
+  - post-connector features  = out.pooler_output[0]        -> (64, D)   saved as float16 in features/<model>/<sha>.npz
+  - pre-connector features   = out.last_hidden_state[0]    -> (1024, 768) saved as float16 in pre_connector/<model>/<sha>.npz
+Each file is written atomically and skipped on re-run, so an interrupted run resumes where it stopped.
+Forward passes: CPU, float32, torch threads = logical CPUs (Section 2).
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (FEAT_DIR, IMG_DIR, MANIFEST_DIR, MODELS, MODEL_NAMES, N_TOKENS, PRE_DIR, PRE_TOKENS,  # noqa: E402
+                    PRE_DIM, StageLog, read_csv, seed_everything, sha256_array, update_receipt,
+                    update_receipt_key)
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from PIL import Image  # noqa: E402
+from transformers import AutoImageProcessor, AutoModelForImageTextToText  # noqa: E402
+
+LOG = StageLog("03_extract_features")
+PROC_KW = dict(do_image_splitting=False, size={"longest_edge": 512}, max_image_size={"longest_edge": 512})
+KIND_ORDER = {"blank": 0, "moving_dot": 1}
+
+
+def save_npz(path: Path, **arrays) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.stem + ".tmp.npz")          # np.savez appends .npz unless it is already there
+    np.savez(tmp, **arrays)
+    os.replace(tmp, path)
+
+
+def main() -> None:
+    t0 = time.time()
+    seed_everything()
+    torch.set_num_threads(os.cpu_count() or 4)
+
+    rows = [r for r in read_csv(MANIFEST_DIR / "images.csv") if r["encode"] == "1"]
+    # Check/anchor images first, then test-set images, then training images, so partial runs are still useful.
+    def prio(r):
+        return (KIND_ORDER.get(r["kind"], 2), 0 if "TEST" in r["units"] else 1, r["sha256"])
+    rows.sort(key=prio)
+    shas = [r["sha256"] for r in rows]
+    assert len(shas) == len(set(shas)), "duplicate sha in images.csv"
+    LOG(f"images to encode: {len(shas)} (threads={torch.get_num_threads()})")
+
+    procs, models = {}, {}
+    for name in MODEL_NAMES:
+        m = MODELS[name]
+        procs[name] = AutoImageProcessor.from_pretrained(m["repo"], revision=m["sha"], **PROC_KW)
+        models[name] = AutoModelForImageTextToText.from_pretrained(m["repo"], revision=m["sha"],
+                                                                   dtype=torch.float32).eval()
+        LOG(f"loaded {name} ({type(models[name]).__name__}) @ {m['sha'][:12]}")
+
+    def done(sha: str) -> bool:
+        return all((FEAT_DIR / n / f"{sha}.npz").exists() and (PRE_DIR / n / f"{sha}.npz").exists()
+                   for n in MODEL_NAMES)
+
+    todo = [s for s in shas if not done(s)]
+    LOG(f"already complete: {len(shas) - len(todo)}; to do: {len(todo)}")
+
+    quant_rel = {n: [] for n in MODEL_NAMES}   # relative fp16 rounding error of the post-connector features
+    t_start = time.time()
+    for i, sha in enumerate(todo):
+        img = Image.open(IMG_DIR / f"{sha}.png").convert("RGB")
+        arr = np.asarray(img, dtype=np.uint8)
+        assert sha256_array(arr) == sha, f"image {sha} does not match its SHA-256 name"
+        pv_ref = None
+        for name in MODEL_NAMES:
+            pv = procs[name](images=[img], return_tensors="pt")["pixel_values"]
+            assert tuple(pv.shape) == (1, 1, 3, 512, 512), tuple(pv.shape)
+            if pv_ref is None:
+                pv_ref = pv
+            else:
+                assert torch.equal(pv, pv_ref), "the two processors disagree on pixel_values"
+            if (FEAT_DIR / name / f"{sha}.npz").exists() and (PRE_DIR / name / f"{sha}.npz").exists():
+                continue
+            with torch.inference_mode():
+                out = models[name].get_image_features(pixel_values=pv)
+            post = out.pooler_output[0].float().numpy()          # (64, D)
+            pre = out.last_hidden_state[0].float().numpy()       # (1024, 768)
+            d = MODELS[name]["text_dim"]
+            assert post.shape == (N_TOKENS, d), f"{name} post {post.shape} != {(N_TOKENS, d)}"
+            assert pre.shape == (PRE_TOKENS, PRE_DIM), f"{name} pre {pre.shape} != {(PRE_TOKENS, PRE_DIM)}"
+            post16, pre16 = post.astype(np.float16), pre.astype(np.float16)
+            assert np.isfinite(post16).all() and np.isfinite(pre16).all(), "non-finite values after fp16 cast"
+            nrm = float(np.linalg.norm(post))
+            if nrm > 0:
+                quant_rel[name].append(float(np.linalg.norm(post - post16.astype(np.float32)) / nrm))
+            save_npz(FEAT_DIR / name / f"{sha}.npz", post=post16)
+            save_npz(PRE_DIR / name / f"{sha}.npz", pre=pre16)
+        if (i + 1) % 25 == 0 or i + 1 == len(todo):
+            el = time.time() - t_start
+            rate = (i + 1) / el
+            eta = (len(todo) - i - 1) / rate if rate > 0 else float("nan")
+            LOG(f"{i + 1}/{len(todo)} images  {rate:.2f} img/s  elapsed {el / 60:.1f} min  ETA {eta / 60:.1f} min")
+
+    # ---- final integrity pass over the cache (cheap: shapes, dtype, finiteness)
+    counts = {}
+    for name in MODEL_NAMES:
+        d = MODELS[name]["text_dim"]
+        n_ok = 0
+        for sha in shas:
+            with np.load(FEAT_DIR / name / f"{sha}.npz") as z:
+                p = z["post"]
+                assert p.shape == (N_TOKENS, d) and p.dtype == np.float16, (name, sha, p.shape, p.dtype)
+            with np.load(PRE_DIR / name / f"{sha}.npz") as z:
+                q = z["pre"]
+                assert q.shape == (PRE_TOKENS, PRE_DIM) and q.dtype == np.float16, (name, sha, q.shape, q.dtype)
+            n_ok += 1
+        counts[name] = {
+            "post_shape": [N_TOKENS, d], "post_dtype": "float16",
+            "pre_shape": [PRE_TOKENS, PRE_DIM], "pre_dtype": "float16",
+            "n_files_verified": n_ok,
+            "median_relative_fp16_rounding_error": float(np.median(quant_rel[name])) if quant_rel[name] else None,
+            "max_relative_fp16_rounding_error": float(np.max(quant_rel[name])) if quant_rel[name] else None,
+            "images_encoded_this_run": len(quant_rel[name]),
+        }
+        LOG(f"{name}: verified {n_ok} post/pre file pairs; shapes {counts[name]['post_shape']} / "
+            f"{counts[name]['pre_shape']}")
+    update_receipt("feature_extraction", {
+        "images_total": len(shas), "per_model": counts,
+        "processor_args": {"do_image_splitting": False, "size": {"longest_edge": 512},
+                           "max_image_size": {"longest_edge": 512}},
+        "forward": "model.get_image_features(pixel_values) on CPU, float32, batch of 1",
+        "stored_as": "float16 .npz per image, keys: post (features), pre (vision-encoder output before connector)",
+    })
+    update_receipt_key("timing_s", "03_extract_features", round(time.time() - t0, 1))
+    LOG("stage 03 done")
+
+
+if __name__ == "__main__":
+    main()
+
+===== scripts/04_checks.py =====
+#!/usr/bin/env python3
+"""Stage 04: checks before fitting (Section 7).
+
+1. Moving dot: 64 images (black filled circle, radius 24, centred in each cell of the 8 x 8 grid) against a
+   blank white image. For each model, the token with the largest residual L2 norm is compared with the cell
+   index (row-major). Also the fraction of images where the two models pick the same token.
+   Pass = agreement >= 90%. Below 90% the run continues, and summary.md gets a warning (Section 7).
+2. Cross-model pre-connector comparison on the 64 dot images (informational, because the encoder weights differ).
+3. Determinism: 5 test-set images are encoded twice per model in fresh forward passes; the largest absolute
+   difference is reported, along with the difference from the stored float16 features.
+
+Outputs: checks/moving_dot.csv, checks/determinism.txt, checks/pre_connector_cross_model.txt, receipt.json [checks].
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (CHECKS_DIR, FEAT_DIR, IMG_DIR, MANIFEST_DIR, MODELS, MODEL_NAMES, N_TOKENS, PRE_DIR,  # noqa: E402
+                    PRE_TOKENS, PRE_DIM, StageLog, read_csv, seed_everything, sha256_array, update_receipt_key,
+                    write_csv)
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from PIL import Image  # noqa: E402
+from transformers import AutoImageProcessor, AutoModelForImageTextToText  # noqa: E402
+
+LOG = StageLog("04_checks")
+PROC_KW = dict(do_image_splitting=False, size={"longest_edge": 512}, max_image_size={"longest_edge": 512})
+AGREE_THRESHOLD = 0.90
+
+
+def load_post(name: str, sha: str) -> np.ndarray:
+    with np.load(FEAT_DIR / name / f"{sha}.npz") as z:
+        return z["post"].astype(np.float64)
+
+
+def load_pre(name: str, sha: str) -> np.ndarray:
+    with np.load(PRE_DIR / name / f"{sha}.npz") as z:
+        return z["pre"].astype(np.float64)
+
+
+def moving_dot_check(images: list[dict]) -> dict:
+    dots = sorted((r for r in images if r["kind"] == "moving_dot"), key=lambda r: int(r["cell"]))
+    blank = [r for r in images if r["kind"] == "blank"]
+    assert len(dots) == 64 and len(blank) == 1, (len(dots), len(blank))
+    blank_sha = blank[0]["sha256"]
+    rows = []
+    preds = {n: [] for n in MODEL_NAMES}
+    tops = {n: [] for n in MODEL_NAMES}
+    for r in dots:
+        cell = int(r["cell"])
+        row, col = divmod(cell, 8)
+        rec = {"cell": cell, "row": row, "col": col}
+        for n in MODEL_NAMES:
+            resid = load_post(n, r["sha256"]) - load_post(n, blank_sha)          # (64, D)
+            norms = np.linalg.norm(resid, axis=1)
+            assert norms.shape == (N_TOKENS,)
+            pred = int(np.argmax(norms))
+            srt = np.sort(norms)
+            preds[n].append(pred)
+            tops[n].append(float(norms[pred]))
+            rec[f"pred_{n}"] = pred
+            rec[f"correct_{n}"] = pred == cell
+            rec[f"top_norm_{n}"] = round(float(norms[pred]), 6)
+            rec[f"top_to_second_ratio_{n}"] = round(float(srt[-1] / srt[-2]), 4) if srt[-2] > 0 else ""
+        rec["same_token"] = rec["pred_256M"] == rec["pred_500M"]
+        rows.append(rec)
+    write_csv(CHECKS_DIR / "moving_dot.csv", rows)
+    acc = {n: float(np.mean([p == c for p, c in zip(preds[n], range(64))])) for n in MODEL_NAMES}
+    agree = float(np.mean([a == b for a, b in zip(preds["256M"], preds["500M"])]))
+    return {
+        "n_images": 64, "accuracy_256M_argmax_equals_cell": acc["256M"],
+        "accuracy_500M_argmax_equals_cell": acc["500M"], "agreement_same_token_256M_500M": agree,
+        "agreement_threshold": AGREE_THRESHOLD, "pass": bool(agree >= AGREE_THRESHOLD),
+        "criterion": "agreement >= 90% of positions (Section 7)",
+        "token_order": "row-major, token index = row * 8 + col (verified by accuracy above)",
+    }
+
+
+def moving_dot_diagnostics(images: list[dict]) -> str:
+    """Diagnostics only (no protocol effect): where the peak token lands relative to the dot, and how much of
+    the residual norm sits in the 3 x 3 neighbourhood of the true cell (uniform spread would give 9/64 = 0.141)."""
+    dots = sorted((r for r in images if r["kind"] == "moving_dot"), key=lambda r: int(r["cell"]))
+    blank_sha = [r for r in images if r["kind"] == "blank"][0]["sha256"]
+    out = ["Moving-dot diagnostics (informational; the pass/fail rule uses only the argmax agreement).",
+           "Chebyshev distance in grid cells between the peak token and the true cell, and the share of total",
+           "residual norm inside the 3 x 3 neighbourhood of the true cell (uniform spread = 9/64 = 0.1406).", ""]
+    for n in MODEL_NAMES:
+        dist, mass, transposed = [], [], 0
+        for r in dots:
+            rr, cc = divmod(int(r["cell"]), 8)
+            norms = np.linalg.norm(load_post(n, r["sha256"]) - load_post(n, blank_sha), axis=1)
+            peak = int(np.argmax(norms))
+            pr, pc = divmod(peak, 8)
+            dist.append(max(abs(pr - rr), abs(pc - cc)))
+            transposed += int(peak == cc * 8 + rr)
+            nb = [t for t in range(64) if abs(t // 8 - rr) <= 1 and abs(t % 8 - cc) <= 1]
+            mass.append(float(norms[nb].sum() / norms.sum()))
+        hist = {d: dist.count(d) for d in sorted(set(dist))}
+        out += [f"{n}: peak distance histogram (cells -> count) {hist}",
+                f"{n}: mean peak distance {np.mean(dist):.3f} cells; median share of norm in 3x3 {np.median(mass):.4f}",
+                f"{n}: peaks at the transposed position (col*8+row): {transposed} of 64", ""]
+    return "\n".join(out) + "\n"
+
+
+def cross_model_pre(images: list[dict]) -> dict:
+    dots = [r for r in images if r["kind"] == "moving_dot"]
+    cos = []
+    for r in dots:
+        a = load_pre("256M", r["sha256"]).reshape(-1)
+        b = load_pre("500M", r["sha256"]).reshape(-1)
+        cos.append(float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b))))
+    return {"n_images": len(cos), "mean_cosine_256M_vs_500M_pre_connector": float(np.mean(cos)),
+            "min": float(np.min(cos)), "max": float(np.max(cos)),
+            "shape": [PRE_TOKENS, PRE_DIM], "note": "flattened (1024 x 768) pre-connector outputs"}
+
+
+def determinism_check(records: list[dict]) -> dict:
+    seen, picks = set(), []
+    for r in records:
+        if r["unit"] == "TEST" and r["scene_id"] not in seen:
+            seen.add(r["scene_id"])
+            picks.append(r["tinted_sha256"])
+        if len(picks) == 5:
+            break
+    assert len(picks) == 5
+    torch.set_num_threads(os.cpu_count() or 4)
+    out = {}
+    for name in MODEL_NAMES:
+        m = MODELS[name]
+        proc = AutoImageProcessor.from_pretrained(m["repo"], revision=m["sha"], **PROC_KW)
+        model = AutoModelForImageTextToText.from_pretrained(m["repo"], revision=m["sha"], dtype=torch.float32).eval()
+        d_run, d_post_stored, d_pre_stored = 0.0, 0.0, 0.0
+        for sha in picks:
+            img = Image.open(IMG_DIR / f"{sha}.png").convert("RGB")
+            assert sha256_array(np.asarray(img, dtype=np.uint8)) == sha
+            pv = proc(images=[img], return_tensors="pt")["pixel_values"]
+            runs = []
+            for _ in range(2):
+                with torch.inference_mode():
+                    o = model.get_image_features(pixel_values=pv)
+                runs.append((o.pooler_output[0].float().numpy(), o.last_hidden_state[0].float().numpy()))
+            d_run = max(d_run, float(np.max(np.abs(runs[0][0] - runs[1][0]))),
+                        float(np.max(np.abs(runs[0][1] - runs[1][1]))))
+            stored_post = load_post(name, sha)
+            stored_pre = load_pre(name, sha)
+            d_post_stored = max(d_post_stored, float(np.max(np.abs(runs[0][0].astype(np.float16).astype(np.float64) - stored_post))))
+            d_pre_stored = max(d_pre_stored, float(np.max(np.abs(runs[0][1].astype(np.float16).astype(np.float64) - stored_pre))))
+        out[name] = {"max_abs_diff_run1_vs_run2_fp32": d_run,
+                     "max_abs_diff_fresh_fp16_vs_stored_post": d_post_stored,
+                     "max_abs_diff_fresh_fp16_vs_stored_pre": d_pre_stored}
+        LOG(f"determinism {name}: run-to-run max |diff| = {d_run:.3e}; fresh vs stored post {d_post_stored:.3e}, "
+            f"pre {d_pre_stored:.3e}")
+        del model
+    out["images"] = picks
+    return out
+
+
+def main() -> None:
+    t0 = time.time()
+    seed_everything()
+    CHECKS_DIR.mkdir(parents=True, exist_ok=True)
+    images = read_csv(MANIFEST_DIR / "images.csv")
+    records = read_csv(MANIFEST_DIR / "records.csv")
+
+    md = moving_dot_check(images)
+    LOG(f"moving dot: acc 256M {md['accuracy_256M_argmax_equals_cell']:.3f}, 500M {md['accuracy_500M_argmax_equals_cell']:.3f}, "
+        f"agreement {md['agreement_same_token_256M_500M']:.3f} -> {'PASS' if md['pass'] else 'FAIL (warning)'}")
+    update_receipt_key("checks", "moving_dot", md)
+    (CHECKS_DIR / "moving_dot_diagnostics.txt").write_text(moving_dot_diagnostics(images), encoding="utf-8")
+
+    xm = cross_model_pre(images)
+    (CHECKS_DIR / "pre_connector_cross_model.txt").write_text(
+        "Pre-connector (vision encoder output) comparison between the two models on the 64 moving-dot images.\n"
+        f"Mean cosine (flattened 1024x768): {xm['mean_cosine_256M_vs_500M_pre_connector']:.6f} "
+        f"(min {xm['min']:.6f}, max {xm['max']:.6f}).\n"
+        "The encoder weights differ in every tensor (checks/encoder_hash.csv), so this is expected to be well below 1.\n",
+        encoding="utf-8")
+    update_receipt_key("checks", "pre_connector_cross_model", xm)
+    LOG(f"pre-connector cross-model mean cosine {xm['mean_cosine_256M_vs_500M_pre_connector']:.4f}")
+
+    det = determinism_check(records)
+    lines = ["Determinism: 5 test-set images, each encoded twice per model in fresh forward passes (CPU, float32, batch 1).",
+             f"Images (SHA-256): {', '.join(det['images'])}", ""]
+    for n in MODEL_NAMES:
+        d = det[n]
+        lines += [f"{n}:",
+                  f"  largest absolute difference, run 1 vs run 2 (fp32, post and pre): {d['max_abs_diff_run1_vs_run2_fp32']:.6e}",
+                  f"  largest absolute difference, fresh fp16-rounded vs stored post features: {d['max_abs_diff_fresh_fp16_vs_stored_post']:.6e}",
+                  f"  largest absolute difference, fresh fp16-rounded vs stored pre features: {d['max_abs_diff_fresh_fp16_vs_stored_pre']:.6e}"]
+    (CHECKS_DIR / "determinism.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    update_receipt_key("checks", "determinism", det)
+    update_receipt_key("timing_s", "04_checks", round(time.time() - t0, 1))
+    LOG("stage 04 done")
+
+
+if __name__ == "__main__":
+    main()
+
+===== scripts/05_fit.py =====
+#!/usr/bin/env python3
+"""Stage 05: all fits, cross-validation, held-out metrics, shuffled-pairing nulls and bootstrap (Sections 5-6).
+
+For each unit (A seeds, B sizes, C sizes) and direction:
+  - training rows = records x 64 tokens; X = residuals of the source model, Y = residuals of the target model;
+  - settings: ridge c in {0.02, 0.2, 2, 20, 100}; PCR k in {16, 64, 256} (capped at rank); Procrustes, scale fitted;
+  - cross-validation grouped by scene (5 folds; leave-one-scene-out when a set has fewer than 5 scenes),
+    for every setting; the ridge penalty is chosen by the highest mean CV record cosine, within the training set;
+  - held-out metrics on the shared test set: record cosine (1,600 records) and contrast cosine (800 pairs),
+    both scored against the REAL held-out targets;
+  - the same fit with each training record's Y taken from a different record (seeded derangement), for every setting.
+All linear algebra is float64. Features were stored as float16 (stage 03).
+Self-bridges (256M->256M, 500M->500M) are run for condition A only, as a pipeline check.
+
+Interpretation choices (also in DEVIATIONS.md): null rows report train_cos and cv_cos against the shuffled
+targets the fit was given; their held-out metrics use the real held-out targets.
+"""
+from __future__ import annotations
+
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (DATA_DIR, DIRECTIONS, FEAT_DIR, MANIFEST_DIR, MODELS, MODEL_NAMES, N_BOOT,  # noqa: E402
+                    N_FOLDS, N_TOKENS, PCR_K, RESULTS_DIR, RIDGE_C, STRENGTH, TINT_PALETTES, StageLog,
+                    read_csv, rng_for, seed_everything, update_receipt_key, write_csv)
+
+import numpy as np  # noqa: E402
+
+LOG = StageLog("05_fit")
+SETTINGS = [("ridge", c) for c in RIDGE_C] + [("pcr", k) for k in PCR_K] + [("procrustes", None)]
+N_TEST_SCENES, N_TEST_RECORDS, N_PAIRS = 200, 1600, 800
+
+
+def setting_name(method: str, param) -> str:
+    if method == "ridge":
+        return f"c={param:g}"
+    if method == "pcr":
+        return f"k={param}"
+    return "scale_fitted"
+
+
+class Solver:
+    """Fits W (Ds x Dt) from rows X (N x Ds) and targets Y (N x Dt). Caches X-only quantities across targets."""
+
+    def __init__(self, X: np.ndarray):
+        self.X = X
+        self.N, self.Ds = X.shape
+        self.G = X.T @ X
+        self.mean_diag = float(np.mean(np.diag(self.G)))
+        self._svd = None
+        self._eig = None
+
+    def eigvals_desc(self) -> np.ndarray:
+        if self._eig is None:
+            self._eig = np.clip(np.linalg.eigvalsh(self.G), 0.0, None)[::-1].copy()
+        return self._eig
+
+    def svd(self):
+        if self._svd is None:
+            self._svd = np.linalg.svd(self.X, full_matrices=False)
+        return self._svd
+
+    def rank(self) -> int:
+        _, S, _ = self.svd()
+        tol = max(self.N, self.Ds) * np.finfo(np.float64).eps * S[0]   # numpy.linalg.matrix_rank convention
+        return int(np.sum(S > tol))
+
+    def fit(self, Y: np.ndarray, method: str, param):
+        if method == "ridge":
+            lam = param * self.mean_diag                                  # lambda = c * mean(diag(X^T X))
+            W = np.linalg.solve(self.G + lam * np.eye(self.Ds), self.X.T @ Y)  # (X^T X + lambda I)^-1 X^T Y
+            return W, {"lambda": lam}
+        if method == "pcr":
+            U, S, Vt = self.svd()
+            k = min(param, self.rank())                                   # capped at X's rank
+            W = Vt[:k].T @ ((U[:, :k].T @ Y) / S[:k, None])               # V_k S_k^-1 U_k^T Y
+            return W, {"rank_used": k}
+        if method == "procrustes":
+            B = self.X.T @ Y                                              # X^T Y = U Sigma V^T ; W0 = U V^T
+            U, _, Vt = np.linalg.svd(B, full_matrices=False)
+            W0 = U @ Vt
+            s = float(np.sum(W0 * B)) / float(np.trace(W0.T @ self.G @ W0))  # trace(W0^T X^T Y) / ||X W0||_F^2
+            return s * W0, {"scale": s}
+        raise ValueError(method)
+
+
+def cos_rows(P: np.ndarray, A: np.ndarray) -> np.ndarray:
+    num = np.sum(P * A, axis=1)
+    den = np.linalg.norm(P, axis=1) * np.linalg.norm(A, axis=1)
+    return np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0)
+
+
+def make_folds(scene_of: list[str], tags: tuple):
+    uniq = sorted(set(scene_of))
+    scenes = np.array(scene_of)
+    if len(uniq) < N_FOLDS:
+        groups = [[s] for s in uniq]
+        scheme = f"leave-one-scene-out ({len(uniq)} folds)"
+    else:
+        perm = rng_for(*tags).permutation(len(uniq))
+        groups = [[] for _ in range(N_FOLDS)]
+        for j, idx in enumerate(perm):
+            groups[j % N_FOLDS].append(uniq[idx])
+        scheme = f"{N_FOLDS}-fold grouped by scene"
+    folds = []
+    for g in groups:
+        te = np.where(np.isin(scenes, g))[0]
+        tr = np.where(~np.isin(scenes, g))[0]
+        assert len(te) > 0 and len(tr) > 0
+        folds.append((tr, te))
+    return folds, scheme
+
+
+def derangement(n: int, rng: np.random.Generator) -> np.ndarray:
+    assert n >= 2
+    while True:
+        p = rng.permutation(n)
+        if not np.any(p == np.arange(n)):
+            return p
+
+
+def load_features(needed: set[str]) -> dict[str, dict[str, np.ndarray]]:
+    feats = {}
+    for name in MODEL_NAMES:
+        d = {}
+        for sha in needed:
+            with np.load(FEAT_DIR / name / f"{sha}.npz") as z:
+                d[sha] = z["post"]                                      # float16 (64, D)
+        feats[name] = d
+    return feats
+
+
+def residuals(records: list[dict], feats: dict, name: str) -> np.ndarray:
+    """Residual per record: features(tinted) - features(gray of the same scene), float64, (n, 64, D)."""
+    out = np.empty((len(records), N_TOKENS, MODELS[name]["text_dim"]), dtype=np.float64)
+    for i, r in enumerate(records):
+        out[i] = (feats[name][r["tinted_sha256"]].astype(np.float64)
+                  - feats[name][r["gray_sha256"]].astype(np.float64))
+    return out
+
+
+def main() -> None:
+    t0 = time.time()
+    seed_everything()
+    images = read_csv(MANIFEST_DIR / "images.csv")
+    records = read_csv(MANIFEST_DIR / "records.csv")
+    conds = {r["unit"]: r for r in read_csv(MANIFEST_DIR / "conditions.csv")}
+    needed = {r["tinted_sha256"] for r in records} | {r["gray_sha256"] for r in records}
+    encodable = {r["sha256"] for r in images if r["encode"] == "1"}
+    assert needed <= encodable, "records reference images that were not encoded"
+    LOG(f"loading float16 features for {len(needed)} images x {len(MODEL_NAMES)} models")
+    feats = load_features(needed)
+    LOG("features loaded")
+
+    by_unit = defaultdict(list)
+    for r in records:
+        by_unit[r["unit"]].append(r)
+
+    # ------------------------------------------------------------ shared test set
+    test_recs = by_unit["TEST"]
+    test_scenes = sorted({r["scene_id"] for r in test_recs})
+    assert len(test_scenes) == N_TEST_SCENES and len(test_recs) == N_TEST_RECORDS
+    row_of = {(r["scene_id"], r["variant_key"]): i for i, r in enumerate(test_recs)}
+    pair_i0, pair_i1, pair_meta = [], [], []     # scene-major: 4 pairs per scene (2 palettes x 2 strengths)
+    for s in test_scenes:
+        for pal in TINT_PALETTES:
+            for pat in STRENGTH:
+                i0, i1 = row_of[(s, f"{pat}|{pal}|a0")], row_of[(s, f"{pat}|{pal}|a1")]
+                pair_i0.append(i0)
+                pair_i1.append(i1)
+                pair_meta.append({"scene_id": s, "palette": pal, "strength": pat,
+                                  "domain": test_recs[i0]["domain"]})
+    pair_i0, pair_i1 = np.array(pair_i0), np.array(pair_i1)
+    assert len(pair_i0) == N_PAIRS
+    test_res = {m: residuals(test_recs, feats, m) for m in MODEL_NAMES}
+    test_dx = {m: test_res[m][pair_i0] - test_res[m][pair_i1] for m in MODEL_NAMES}   # F(a0) - F(a1) per pair
+    boot_idx = rng_for("bootstrap").integers(0, N_TEST_SCENES, size=(N_BOOT, N_TEST_SCENES))
+    LOG(f"test set: {len(test_recs)} records, {N_PAIRS} contrast pairs, {N_BOOT} bootstrap resamples")
+
+    fit_rows, margin_rows, cv_rows, spec_rows, grp_rows, pair_lines = [], [], [], [], [], []
+    unit_names = sorted((u for u in by_unit if u.startswith(("A_", "B_", "C_"))),
+                        key=lambda u: (u[0], u))
+    assert len(unit_names) == 27, len(unit_names)
+
+    for unit in unit_names:
+        recs = by_unit[unit]
+        cmeta = conds[unit]
+        n = len(recs)
+        dirs = [(dn, src, tgt, "cross") for dn, (src, tgt) in DIRECTIONS.items()]
+        if unit.startswith("A_"):
+            dirs += [(f"{m}_to_{m}", m, m, "self") for m in MODEL_NAMES]
+        scene_of = [r["scene_id"] for r in recs]
+        for dname, src, tgt, bridge in dirs:
+            Rs = residuals(recs, feats, src)                      # (n, 64, Ds)
+            Rt = residuals(recs, feats, tgt)                      # (n, 64, Dt)
+            Ds, Dt = Rs.shape[2], Rt.shape[2]
+            X = Rs.reshape(n * N_TOKENS, Ds)
+            perm = derangement(n, rng_for("null", unit, src, tgt, bridge))
+            Rt_null = Rt[perm]                                    # record i takes record perm[i]'s token rows
+            folds, scheme = make_folds(scene_of, ("folds", unit, src, tgt, bridge))
+            LOG(f"{unit} {dname} ({bridge}): n={n} records, rows={n * N_TOKENS}, Ds={Ds}, Dt={Dt}, CV={scheme}")
+
+            # ---- cross-validation for every setting, real and null targets
+            cv_rec = {(m, p, nl): np.zeros(n) for m, p in SETTINGS for nl in (False, True)}
+            for tr, te in folds:
+                rows_tr = (tr[:, None] * N_TOKENS + np.arange(N_TOKENS)).ravel()
+                solver = Solver(X[rows_tr])                 # design matrix is shared by real and null targets
+                for nl in (False, True):
+                    Yrec = Rt_null if nl else Rt
+                    Ytr = Yrec[tr].reshape(-1, Dt)
+                    for m, p in SETTINGS:
+                        W, _ = solver.fit(Ytr, m, p)
+                        pred = (Rs[te] @ W).reshape(len(te), -1)
+                        cv_rec[(m, p, nl)][te] = cos_rows(pred, Yrec[te].reshape(len(te), -1))
+            cv_sum = {k: float(np.mean(v)) for k, v in cv_rec.items()}
+            ridge_cv = {c: cv_sum[("ridge", c, False)] for c in RIDGE_C}
+            c_chosen = max(RIDGE_C, key=lambda c: (ridge_cv[c], -c))    # highest CV cosine; ties -> smaller c
+            cv_rows.append(dict(unit=unit, condition=cmeta["condition"], seed=cmeta["seed"], direction=dname,
+                                bridge=bridge, cv_scheme=scheme, n_folds=len(folds), n_records=n,
+                                c_chosen=c_chosen, **{f"cv_cos_c{c:g}": round(ridge_cv[c], 6) for c in RIDGE_C}))
+
+            # ---- full-training-set fits, real and null
+            full = Solver(X)
+            eig = full.eigvals_desc()
+            spec_rows.append(dict(unit=unit, condition=cmeta["condition"], seed=cmeta["seed"], direction=dname,
+                                  bridge=bridge, n_rows=n * N_TOKENS, n_features=Ds,
+                                  participation_ratio=float(eig.sum() ** 2 / np.sum(eig ** 2)),
+                                  numerical_rank=full.rank(),
+                                  top50_eigenvalues=";".join(f"{v:.6g}" for v in eig[:50])))
+            results = {}
+            for nl in (False, True):
+                Yrec = Rt_null if nl else Rt
+                Yfull = Yrec.reshape(n * N_TOKENS, Dt)
+                for m, p in SETTINGS:
+                    W, info = full.fit(Yfull, m, p)
+                    train_cos = cos_rows((Rs @ W).reshape(n, -1), Yrec.reshape(n, -1))
+                    rec_cos = cos_rows((test_res[src] @ W).reshape(N_TEST_RECORDS, -1),
+                                       test_res[tgt].reshape(N_TEST_RECORDS, -1))
+                    pred_dx = (test_dx[src] @ W).reshape(N_PAIRS, -1)
+                    dy = test_dx[tgt].reshape(N_PAIRS, -1)
+                    pair_cos = cos_rows(pred_dx, dy)
+                    norm_ratio = np.linalg.norm(pred_dx, axis=1) / np.linalg.norm(dy, axis=1)
+                    scene_means = pair_cos.reshape(N_TEST_SCENES, 4).mean(axis=1)
+                    boot = scene_means[boot_idx].mean(axis=1)
+                    ci_lo, ci_hi = np.percentile(boot, [2.5, 97.5])
+                    results[(m, p, nl)] = dict(
+                        train_cos=float(train_cos.mean()), rec_cos=float(rec_cos.mean()),
+                        contrast=float(pair_cos.mean()), contrast_median=float(np.median(pair_cos)),
+                        ci_lo=float(ci_lo), ci_hi=float(ci_hi), norm_ratio=float(norm_ratio.mean()),
+                        scene_means=scene_means, pair_cos=pair_cos, norm_ratio_pair=norm_ratio, info=info,
+                        eff_df=(float(np.sum(eig / (eig + info["lambda"]))) if m == "ridge" else ""))
+            for (m, p, nl), r in results.items():
+                st = setting_name(m, p)
+                fit_rows.append(dict(
+                    unit=unit, condition=cmeta["condition"], seed=cmeta["seed"], param=cmeta["param"],
+                    direction=dname, bridge=bridge, source_model=src, target_model=tgt,
+                    n_scenes=cmeta["n_scenes"], n_records=n, n_rows=n * N_TOKENS, cv_scheme=scheme,
+                    method=m, setting=st, null=nl,
+                    cv_chosen=bool(m == "ridge" and p == c_chosen and not nl),
+                    train_cos=r["train_cos"], cv_cos=cv_sum[(m, p, nl)],
+                    heldout_record_cos=r["rec_cos"], heldout_contrast_cos=r["contrast"],
+                    heldout_contrast_median=r["contrast_median"], ci_lo=r["ci_lo"], ci_hi=r["ci_hi"],
+                    norm_ratio=r["norm_ratio"], eff_df=r["eff_df"], rank_used=r["info"].get("rank_used", ""),
+                    lambda_value=r["info"].get("lambda", ""), procrustes_scale=r["info"].get("scale", ""),
+                    n_pairs=N_PAIRS, n_test_records=N_TEST_RECORDS))
+                # group breakdowns and pair-level values
+                for gtype in ("palette", "strength", "domain"):
+                    for gval in sorted({pm[gtype] for pm in pair_meta}):
+                        sel = np.array([pm[gtype] == gval for pm in pair_meta])
+                        grp_rows.append(dict(unit=unit, condition=cmeta["condition"], seed=cmeta["seed"],
+                                             direction=dname, bridge=bridge, method=m, setting=st, null=nl,
+                                             group_type=gtype, group=gval, n_pairs=int(sel.sum()),
+                                             heldout_contrast_cos=float(r["pair_cos"][sel].mean()),
+                                             norm_ratio=float(r["norm_ratio_pair"][sel].mean())))
+                for pi, pm in enumerate(pair_meta):
+                    pair_lines.append(f"{unit},{dname},{bridge},{m},{st},{int(nl)},{pi},{pm['scene_id']},"
+                                      f"{pm['palette']},{pm['strength']},{r['pair_cos'][pi]:.8f},"
+                                      f"{r['norm_ratio_pair'][pi]:.8f}")
+
+            # ---- shuffled-pairing null margin, paired by test scene (Section 6)
+            for m, p in SETTINGS:
+                real, nul = results[(m, p, False)], results[(m, p, True)]
+                diff = real["scene_means"] - nul["scene_means"]
+                mb = diff[boot_idx].mean(axis=1)
+                m_lo, m_hi = np.percentile(mb, [2.5, 97.5])
+                margin_rows.append(dict(
+                    unit=unit, condition=cmeta["condition"], seed=cmeta["seed"], direction=dname, bridge=bridge,
+                    method=m, setting=setting_name(m, p),
+                    real_heldout_contrast=real["contrast"], null_heldout_contrast=nul["contrast"],
+                    null_margin=float(diff.mean()), margin_ci_lo=float(m_lo), margin_ci_hi=float(m_hi),
+                    margin_ci_includes_zero=bool(m_lo <= 0.0 <= m_hi)))
+            LOG(f"  done {unit} {dname}: CV-chosen c = {c_chosen:g}")
+
+    # ------------------------------------------------------------ outputs
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    fit_fields = ["unit", "condition", "seed", "param", "direction", "bridge", "source_model", "target_model",
+                  "n_scenes", "n_records", "n_rows", "cv_scheme", "method", "setting", "null", "cv_chosen",
+                  "train_cos", "cv_cos", "heldout_record_cos", "heldout_contrast_cos", "heldout_contrast_median",
+                  "ci_lo", "ci_hi", "norm_ratio", "eff_df", "rank_used", "lambda_value", "procrustes_scale",
+                  "n_pairs", "n_test_records"]
+    write_csv(RESULTS_DIR / "fits.csv", fit_rows, fit_fields)
+    write_csv(RESULTS_DIR / "null_margins.csv", margin_rows)
+    write_csv(RESULTS_DIR / "cv_choices.csv", cv_rows)
+    write_csv(RESULTS_DIR / "spectra.csv", spec_rows)
+    write_csv(RESULTS_DIR / "breakdown_palette_strength_domain.csv", grp_rows)
+    det = DATA_DIR / "fit_details"
+    det.mkdir(parents=True, exist_ok=True)
+    with open(det / "pair_level_contrast_cos.csv", "w", encoding="utf-8") as f:
+        f.write("unit,direction,bridge,method,setting,null,pair_index,scene_id,palette,strength,"
+                "contrast_cos,norm_ratio\n")
+        f.write("\n".join(pair_lines) + "\n")
+    update_receipt_key("timing_s", "05_fit", round(time.time() - t0, 1))
+    update_receipt_key("counts", "fit_rows", len(fit_rows))
+    update_receipt_key("counts", "margin_rows", len(margin_rows))
+    LOG(f"wrote {len(fit_rows)} fit rows, {len(margin_rows)} margin rows, {len(cv_rows)} CV rows")
+    LOG("stage 05 done")
+
+
+if __name__ == "__main__":
+    main()
+
+===== scripts/06_report.py =====
+#!/usr/bin/env python3
+"""Stage 06: summary.md (tables and Section 9 verdicts), receipt.json (hashes of every output),
+and scripts/all_scripts.txt (one plain-text bundle of all code).
+
+Verdict logic is coded exactly as stated in summary.md. Direction-level rules count as met only if
+both directions meet them (Section 9). Seed-level values are averaged over seeds unless stated.
+"""
+from __future__ import annotations
+
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (CHECKS_DIR, DATA_DIR, MANIFEST_DIR, RESULTS_DIR, ROOT, PCR_K, RIDGE_C, StageLog,  # noqa: E402
+                    read_csv, seed_everything, sha256_file, update_receipt_key, RECEIPT_PATH, SCRIPTS_DIR)
+
+LOG = StageLog("06_report")
+DIRS = ("256M_to_500M", "500M_to_256M")
+EARLIER_RUN = {"256M_to_500M": {"contrast": 0.055, "norm": 1.00}, "500M_to_256M": {"contrast": 0.052, "norm": 1.12},
+           "self_256M": 0.98, "self_500M": 0.96}
+
+
+def fmt(x, nd=4):
+    if x is None or x == "":
+        return "n/a"
+    if isinstance(x, bool):
+        return "yes" if x else "no"
+    return f"{float(x):.{nd}f}"
+
+
+def md_table(header, rows):
+    out = ["| " + " | ".join(header) + " |", "|" + "|".join("---" for _ in header) + "|"]
+    out += ["| " + " | ".join(str(c) for c in r) + " |" for r in rows]
+    return "\n".join(out)
+
+
+def mean(xs):
+    xs = [float(x) for x in xs]
+    return sum(xs) / len(xs)
+
+
+def main() -> None:
+    t0 = time.time()
+    seed_everything()
+    fits = read_csv(RESULTS_DIR / "fits.csv")
+    margins = read_csv(RESULTS_DIR / "null_margins.csv")
+    cvs = read_csv(RESULTS_DIR / "cv_choices.csv")
+    rec = __import__("json").loads(RECEIPT_PATH.read_text(encoding="utf-8"))
+    mdot = rec["checks"]["moving_dot"]
+    enc = rec["encoder_check"]
+    det = rec["checks"]["determinism"]
+
+    def fit(unit, direction, method, setting, null=False, bridge="cross"):
+        hits = [r for r in fits if r["unit"] == unit and r["direction"] == direction and r["method"] == method
+                and r["setting"] == setting and (r["null"] == "True") == null and r["bridge"] == bridge]
+        assert len(hits) == 1, (unit, direction, method, setting, null, bridge, len(hits))
+        return hits[0]
+
+    def margin(unit, direction, method, setting, bridge="cross"):
+        hits = [r for r in margins if r["unit"] == unit and r["direction"] == direction and r["method"] == method
+                and r["setting"] == setting and r["bridge"] == bridge]
+        assert len(hits) == 1, (unit, direction, method, setting, len(hits))
+        return hits[0]
+
+    def chosen_c(unit, direction, bridge="cross"):
+        hits = [r for r in cvs if r["unit"] == unit and r["direction"] == direction and r["bridge"] == bridge]
+        assert len(hits) == 1
+        return float(hits[0]["c_chosen"])
+
+    A_units = [f"A_s{s}" for s in range(1, 6)]
+    ridge_settings = [f"c={c:g}" for c in RIDGE_C]
+    all_settings = ridge_settings + [f"k={k}" for k in PCR_K] + ["scale_fitted"]
+    all_methods = {s: ("ridge" if s.startswith("c=") else "pcr" if s.startswith("k=") else "procrustes")
+                   for s in all_settings}
+
+    lines = []
+    W = lines.append
+
+    # ------------------------------------------------------------------ warning block (Section 7)
+    if not mdot["pass"]:
+        W("> **WARNING: moving-dot check below the 90% threshold (Section 7).** Agreement of the two models' "
+          f"peak tokens is {fmt(mdot['agreement_same_token_256M_500M'], 4)} "
+          f"({round(mdot['agreement_same_token_256M_500M'] * 64):d} of 64), against a threshold of 0.90. "
+          f"Per-model accuracy of the peak token against the true cell: 256M "
+          f"{fmt(mdot['accuracy_256M_argmax_equals_cell'], 4)}, 500M "
+          f"{fmt(mdot['accuracy_500M_argmax_equals_cell'], 4)}. The per-token map assumes matching token positions, "
+          "so this weakens every cross-model result below. The run continued as Section 7 requires. "
+          "See checks/moving_dot.csv and checks/moving_dot_diagnostics.txt.")
+        W("")
+    W("# Preregistered run: what limits the SmolVLM cross-model bridge (V2a / V2b / V2c)")
+    W("")
+    W("Spec: the user's preregistration (not committed; SHA-256 in receipt.json). Section 9 was not edited. "
+      "Scripts: `scripts/00`-`06`. Every number below is generated by `scripts/06_report.py` from `results/`.")
+    W("")
+
+    # ------------------------------------------------------------------ 1. run record
+    env = rec["environment"]
+    W("## 1. Run record")
+    W("")
+    W(md_table(["item", "value"], [
+        ["models", f"SmolVLM-256M-Instruct @ `{rec['models']['256M']['revision_sha'][:12]}`; "
+                   f"SmolVLM-500M-Instruct @ `{rec['models']['500M']['revision_sha'][:12]}`"],
+        ["text hidden sizes", "256M 576; 500M 960 (asserted per image)"],
+        ["device", f"{env['device']} ({env['cpu_model']}, {env['logical_cpus']} logical CPUs, {env['ram_gib']} GiB RAM); "
+                    f"{env['forward_dtype']} forward passes; no GPU"],
+        ["versions", f"torch {env['torch']}, transformers {env['transformers']}, huggingface_hub {env['huggingface_hub']}, "
+                     f"numpy {env['numpy']}, pillow {env['pillow']}, python {env['python']}"],
+        ["seed", str(env["seed"])],
+        ["base scenes", f"{rec['stimuli']['n_scenes']} (1,250 COCO val2017 photos; 150 interface; 150 line-art)"],
+        ["test scenes", "200 (160 photo, 20 interface, 20 line-art); training pool 1,350"],
+        ["records", f"training {rec['conditions_and_images']['n_records_train_total']}; test {rec['conditions_and_images']['n_records_test']}"],
+        ["images encoded", f"{rec['feature_extraction']['images_total']} per model (gray, tinted, moving-dot, blank)"],
+        ["fit rows", f"{rec['counts']['fit_rows']} (real and null, every setting)"],
+        ["stage timings (s)", ", ".join(f"{k}: {v}" for k, v in sorted(rec["timing_s"].items()))],
+    ]))
+    W("")
+
+    # ------------------------------------------------------------------ 2. checks
+    W("## 2. Checks before fitting (Section 7)")
+    W("")
+    W(f"**Moving dot.** 64 images. 256M accuracy {fmt(mdot['accuracy_256M_argmax_equals_cell'])}, "
+      f"500M accuracy {fmt(mdot['accuracy_500M_argmax_equals_cell'])}, same-token agreement "
+      f"{fmt(mdot['agreement_same_token_256M_500M'])}. Threshold 0.90: "
+      f"**{'pass' if mdot['pass'] else 'FAIL, warning issued'}**. Full table in checks/moving_dot.csv.")
+    W("")
+    cm = rec["checks"]["pre_connector_cross_model"]
+    W(f"**Pre-connector cross-model cosine** (64 moving-dot images, flattened 1024 x 768): mean "
+      f"{fmt(cm['mean_cosine_256M_vs_500M_pre_connector'])}, range {fmt(cm['min'])} to {fmt(cm['max'])}.")
+    W("")
+    W(f"**Encoder comparison.** {enc['n_names_in_both']} vision-encoder tensor names exist in both models; "
+      f"{enc['n_names_matching_shape']} match in shape; **{enc['n_names_identical_hash']} have identical SHA-256 hashes**. "
+      f"Relative L2 difference per tensor: median {fmt(enc['relative_l2_diff_256M_vs_500M']['median'])}, "
+      f"range {fmt(enc['relative_l2_diff_256M_vs_500M']['min'])} to {fmt(enc['relative_l2_diff_256M_vs_500M']['max'])}. "
+      "The encoders are different networks. The upper-bound control that Section 7 runs only if every tensor is "
+      "identical was therefore **not run**. Table: checks/encoder_hash.csv.")
+    W("")
+    W(f"**Determinism.** Largest absolute difference between two fresh encodings of the same image (fp32): "
+      f"256M {det['256M']['max_abs_diff_run1_vs_run2_fp32']:.3e}, 500M {det['500M']['max_abs_diff_run1_vs_run2_fp32']:.3e}. "
+      f"Fresh fp16-rounded features against the stored float16 files: 256M "
+      f"{det['256M']['max_abs_diff_fresh_fp16_vs_stored_post']:.3e}, 500M "
+      f"{det['500M']['max_abs_diff_fresh_fp16_vs_stored_post']:.3e}. Details: checks/determinism.txt.")
+    W("")
+
+    # ------------------------------------------------------------------ 3. condition A
+    W("## 3. Condition A (2 photo scenes, all 12 variants; 5 seeds), cross-model")
+    W("")
+    W("Seed-mean over 5 seeds; range = min to max over seeds in brackets. `train` = training record cosine, "
+      "`CV` = mean grouped cross-validated record cosine, `held-out rec` = held-out record cosine, "
+      "`held-out contrast` = the earlier run's metric (800 pairs), `null` = same fit with shuffled pairing, "
+      "`margin` = real minus null contrast, `norm` = norm ratio.")
+    W("")
+    for d in DIRS:
+        rows = []
+        for st in all_settings:
+            m = all_methods[st]
+            rs = [fit(u, d, m, st) for u in A_units]
+            nl = [fit(u, d, m, st, null=True) for u in A_units]
+            mg = [margin(u, d, m, st) for u in A_units]
+            hc = [float(r["heldout_contrast_cos"]) for r in rs]
+            rows.append([st, fmt(mean(r["train_cos"] for r in rs)), fmt(mean(r["cv_cos"] for r in rs)),
+                         fmt(mean(r["heldout_record_cos"] for r in rs)),
+                         f"{fmt(mean(hc))} [{fmt(min(hc))}, {fmt(max(hc))}]",
+                         fmt(mean(r["heldout_contrast_cos"] for r in nl)),
+                         fmt(mean(x["null_margin"] for x in mg)), fmt(mean(r["norm_ratio"] for r in rs), 3),
+                         ", ".join(f"s{i+1}" for i, r in enumerate(rs) if r["cv_chosen"] == "True") or "-"])
+        W(f"### {d}")
+        W("")
+        W(md_table(["setting", "train", "CV", "held-out rec", "held-out contrast [range]", "null", "margin",
+                    "norm", "CV-chosen (seed)"], rows))
+        W("")
+        cvc = [chosen_c(u, d) for u in A_units]
+        W(f"CV-chosen ridge c per seed: {', '.join(f'{c:g}' for c in cvc)}.")
+        W("")
+
+    # ------------------------------------------------------------------ 4. self-bridges
+    W("## 4. Condition A self-bridges (pipeline check; 5 seeds)")
+    W("")
+    sb_rows = []
+    for dn in ("256M_to_256M", "500M_to_500M"):
+        for st in ridge_settings:
+            rs = [fit(u, dn, "ridge", st, bridge="self") for u in A_units]
+            hc = [float(r["heldout_contrast_cos"]) for r in rs]
+            sb_rows.append([dn, st, fmt(mean(r["train_cos"] for r in rs)), fmt(mean(r["heldout_record_cos"] for r in rs)),
+                            fmt(mean(hc)), fmt(min(hc)), fmt(max(hc)), fmt(mean(r["norm_ratio"] for r in rs), 3)])
+    W(md_table(["direction", "setting", "train", "held-out rec", "held-out contrast", "min", "max", "norm"], sb_rows))
+    W("")
+
+    # ------------------------------------------------------------------ 5. condition B
+    W("## 5. Condition B (same 24 records per condition, spread over S scenes; 5 seeds)")
+    W("")
+    for d in DIRS:
+        rows = []
+        for S in (6, 12, 24):
+            for c in RIDGE_C:
+                rs = [fit(f"B_S{S}_s{s}", d, "ridge", f"c={c:g}") for s in range(1, 6)]
+                hc = [float(r["heldout_contrast_cos"]) for r in rs]
+                rows.append([S, f"c={c:g}", fmt(mean(r["train_cos"] for r in rs)), fmt(mean(r["cv_cos"] for r in rs)),
+                             fmt(mean(hc)), fmt(min(hc)), fmt(max(hc)), fmt(mean(r["norm_ratio"] for r in rs), 3)])
+        W(f"### {d}")
+        W("")
+        W(md_table(["S", "setting", "train", "CV", "held-out contrast (mean)", "min", "max", "norm"], rows))
+        W("")
+
+    # ------------------------------------------------------------------ 6. condition C
+    W("## 6. Condition C (N scenes x 1 variant; N = 100, 300 with 3 seeds; N = 1,000 with 1 seed)")
+    W("")
+    for d in DIRS:
+        rows = []
+        for N, seeds in ((100, 3), (300, 3), (1000, 1)):
+            for c in RIDGE_C:
+                rs = [fit(f"C_N{N}_s{s}", d, "ridge", f"c={c:g}") for s in range(1, seeds + 1)]
+                hc = [float(r["heldout_contrast_cos"]) for r in rs]
+                rows.append([N, seeds, f"c={c:g}", fmt(mean(r["train_cos"] for r in rs)), fmt(mean(r["cv_cos"] for r in rs)),
+                             fmt(mean(hc)), fmt(min(hc)), fmt(max(hc)), fmt(mean(r["norm_ratio"] for r in rs), 3)])
+        W(f"### {d}")
+        W("")
+        W(md_table(["N", "seeds", "setting", "train", "CV", "held-out contrast (mean)", "min", "max", "norm"], rows))
+        W("")
+
+    # ------------------------------------------------------------------ 7. C1000 nulls
+    W("## 7. Condition C (N = 1,000): real fits against the shuffled-pairing null")
+    W("")
+    rows = []
+    for d in DIRS:
+        for st in all_settings:
+            m = all_methods[st]
+            r = fit("C_N1000_s1", d, m, st)
+            nl = fit("C_N1000_s1", d, m, st, null=True)
+            mg = margin("C_N1000_s1", d, m, st)
+            rows.append([d, st, "yes" if r["cv_chosen"] == "True" else "", fmt(r["heldout_contrast_cos"]),
+                         fmt(nl["heldout_contrast_cos"]), fmt(mg["null_margin"]),
+                         f"[{fmt(mg['margin_ci_lo'])}, {fmt(mg['margin_ci_hi'])}]",
+                         "yes" if mg["margin_ci_includes_zero"] == "True" else "no",
+                         fmt(r["norm_ratio"], 3)])
+    W(md_table(["direction", "setting", "CV-chosen", "held-out contrast", "null contrast", "margin",
+                "margin 95% CI", "CI includes 0", "norm"], rows))
+    W("")
+
+    # ------------------------------------------------------------------ 8. Earlier-run comparison
+    W("## 8. Comparison with the earlier Nov 30 run (replication checks, not branches)")
+    W("")
+    a_cross = {}
+    for d in DIRS:
+        a_cross[d] = {
+            "c0.02": mean(float(fit(u, d, "ridge", "c=0.02")["heldout_contrast_cos"]) for u in A_units),
+            "cv": mean(float(fit(u, d, "ridge", f"c={chosen_c(u, d):g}")["heldout_contrast_cos"]) for u in A_units),
+            "norm_cv": mean(float(fit(u, d, "ridge", f"c={chosen_c(u, d):g}")["norm_ratio"]) for u in A_units),
+        }
+    W(md_table(["quantity", "ours (condition A, seed-mean)", "earlier run (Nov 30)"], [
+        ["256M to 500M contrast, c=0.02", fmt(a_cross["256M_to_500M"]["c0.02"]), fmt(EARLIER_RUN["256M_to_500M"]["contrast"])],
+        ["500M to 256M contrast, c=0.02", fmt(a_cross["500M_to_256M"]["c0.02"]), fmt(EARLIER_RUN["500M_to_256M"]["contrast"])],
+        ["256M to 500M contrast, CV-chosen c", fmt(a_cross["256M_to_500M"]["cv"]), fmt(EARLIER_RUN["256M_to_500M"]["contrast"])],
+        ["500M to 256M contrast, CV-chosen c", fmt(a_cross["500M_to_256M"]["cv"]), fmt(EARLIER_RUN["500M_to_256M"]["contrast"])],
+        ["256M to 500M norm ratio, CV-chosen c", fmt(a_cross["256M_to_500M"]["norm_cv"], 3), fmt(EARLIER_RUN["256M_to_500M"]["norm"], 2)],
+        ["500M to 256M norm ratio, CV-chosen c", fmt(a_cross["500M_to_256M"]["norm_cv"], 3), fmt(EARLIER_RUN["500M_to_256M"]["norm"], 2)],
+        ["256M self-bridge contrast, CV-chosen c", fmt(mean(float(fit(u, "256M_to_256M", "ridge", f'c={chosen_c(u, "256M_to_256M", "self"):g}', bridge="self")["heldout_contrast_cos"]) for u in A_units)), fmt(EARLIER_RUN["self_256M"], 2)],
+        ["500M self-bridge contrast, CV-chosen c", fmt(mean(float(fit(u, "500M_to_500M", "ridge", f'c={chosen_c(u, "500M_to_500M", "self"):g}', bridge="self")["heldout_contrast_cos"]) for u in A_units)), fmt(EARLIER_RUN["self_500M"], 2)],
+    ]))
+    W("")
+    W("Our stimuli, tint boxes and test scenes differ from the earlier run's (Section 4 and 9). A mismatch is reported, not adjusted.")
+    W("")
+
+    # ------------------------------------------------------------------ 9. verdicts
+    W("## 9. Section 9 decision rules")
+    W("")
+    verdict = {}
+
+    # V2b
+    W("### V2b (prior prediction): all three predicates must hold")
+    W("")
+    p1 = {}
+    rows = []
+    for d in DIRS:
+        train_cv = [float(fit(u, d, "ridge", f"c={chosen_c(u, d):g}")["train_cos"]) for u in A_units]
+        train_002 = [float(fit(u, d, "ridge", "c=0.02")["train_cos"]) for u in A_units]
+        p1[d] = mean(train_cv)
+        rows.append([d, fmt(mean(train_cv)), fmt(min(train_cv)), fmt(max(train_cv)), fmt(mean(train_002))])
+    p1_met = all(p1[d] >= 0.8 for d in DIRS)
+    W("1. In condition A, training record cosine is at least 0.8. Operationalised as the seed-mean at each seed's "
+      "CV-chosen c (the penalty the method would use); the value at c = 0.02 is shown for reference.")
+    W("")
+    W(md_table(["direction", "train cos, CV-chosen c (seed-mean)", "min over seeds", "max over seeds", "train cos, c = 0.02"], rows))
+    W(f"**Predicate 1: {'MET' if p1_met else 'NOT MET'}** (both directions >= 0.8: "
+      f"{', '.join(f'{d} {fmt(p1[d])}' for d in DIRS)}).")
+    W("")
+    p2_detail = {}
+    rows = []
+    for c in RIDGE_C:
+        row = [f"c={c:g}"]
+        for d in DIRS:
+            hc = [float(fit(u, d, "ridge", f"c={c:g}")["heldout_contrast_cos"]) for u in A_units]
+            p2_detail[(d, c)] = mean(hc)
+            row += [fmt(mean(hc)), fmt(max(hc))]
+        rows.append(row)
+    p2_met = all(p2_detail[(d, c)] <= 0.10 for d in DIRS for c in RIDGE_C)
+    W("2. In condition A, held-out contrast cosine is at most 0.10 at every c (seed-mean; the worst seed is also shown).")
+    W("")
+    W(md_table(["c", "256M to 500M (seed-mean)", "256M to 500M (worst seed)", "500M to 256M (seed-mean)", "500M to 256M (worst seed)"], rows))
+    W(f"**Predicate 2: {'MET' if p2_met else 'NOT MET'}**.")
+    W("")
+    # predicate 3
+    rows = []
+    p3_parts = {}
+    A_best = {}
+    for d in DIRS:
+        best_vals = []
+        for st in all_settings:
+            m = all_methods[st]
+            best_vals.append(mean(float(fit(u, d, m, st)["heldout_contrast_cos"]) for u in A_units))
+        A_best[d] = max(best_vals)
+    for d in DIRS:
+        c_cv = chosen_c("C_N1000_s1", d)
+        r = fit("C_N1000_s1", d, "ridge", f"c={c_cv:g}")
+        mg = margin("C_N1000_s1", d, "ridge", f"c={c_cv:g}")
+        val = float(r["heldout_contrast_cos"])
+        lo, hi, mdiff = float(mg["margin_ci_lo"]), float(mg["margin_ci_hi"]), float(mg["null_margin"])
+        excl0 = (lo > 0) or (hi < 0)
+        exceeds_null = excl0 and mdiff > 0
+        beats_A = val > A_best[d]
+        p3_parts[d] = (exceeds_null, beats_A)
+        rows.append([d, f"c={c_cv:g}", fmt(val), fmt(mdiff), f"[{fmt(lo)}, {fmt(hi)}]",
+                     "yes" if exceeds_null else "no", fmt(A_best[d]), "yes" if beats_A else "no"])
+    p3_met = all(p3_parts[d][0] and p3_parts[d][1] for d in DIRS)
+    W("3. In condition C (N = 1,000, cross-validated c), held-out contrast cosine exceeds the null with a 95% CI excluding 0, "
+      "and exceeds condition A's best held-out value. A's best = the highest seed-mean held-out contrast among all of "
+      "condition A's real fits (every method and setting), per direction.")
+    W("")
+    W(md_table(["direction", "C1000 setting", "held-out contrast", "margin vs null", "margin 95% CI",
+                "exceeds null with CI excluding 0", "A best (any method)", "exceeds A best"], rows))
+    W(f"**Predicate 3: {'MET' if p3_met else 'NOT MET'}**.")
+    W("")
+    v2b = p1_met and p2_met and p3_met
+    W(f"**V2b overall: {'MET' if v2b else 'NOT MET'}** (requires predicates 1, 2 and 3).")
+    W("")
+    verdict["V2b"] = {"met": v2b, "p1_met": p1_met, "p2_met": p2_met, "p3_met": p3_met,
+                      "p1_seed_mean_train_cos_cv_c": p1, "p2_max_over_c_seedmean": max(p2_detail.values())}
+
+    # V2c
+    W("### V2c (alternative account)")
+    W("")
+    rows = []
+    v2c_ok = []
+    for d in DIRS:
+        ridge_means = {c: mean(float(fit(u, d, "ridge", f"c={c:g}")["heldout_contrast_cos"]) for u in A_units) for c in RIDGE_C}
+        best_c = max(RIDGE_C, key=lambda c: (ridge_means[c], -c))
+        gap = ridge_means[best_c] - ridge_means[0.02]
+        v2c_ok.append(gap >= 0.10)
+        rows.append([d, f"c={best_c:g}", fmt(ridge_means[best_c]), fmt(ridge_means[0.02]), fmt(gap),
+                     "yes" if gap >= 0.10 else "no"])
+    v2c = all(v2c_ok)
+    W("In condition A, the best-c held-out contrast cosine (seed-mean, c over the grid) exceeds the c = 0.02 value by at least 0.10.")
+    W("")
+    W(md_table(["direction", "best c", "best-c held-out contrast", "c = 0.02 held-out contrast", "gap", ">= 0.10"], rows))
+    W(f"**V2c: {'MET' if v2c else 'NOT MET'}**.")
+    W("")
+    verdict["V2c"] = {"met": v2c}
+
+    # V2a
+    W("### V2a (no linear map works across scenes)")
+    W("")
+    rows = []
+    v2a_all = []
+    for d in DIRS:
+        for st in all_settings:
+            m = all_methods[st]
+            mg = margin("C_N1000_s1", d, m, st)
+            inc = mg["margin_ci_includes_zero"] == "True"
+            v2a_all.append(inc)
+            rows.append([d, st, fmt(mg["null_margin"]), f"[{fmt(mg['margin_ci_lo'])}, {fmt(mg['margin_ci_hi'])}]",
+                         "yes" if inc else "no"])
+    v2a = all(v2a_all)
+    W("In condition C (N = 1,000), the real-minus-null CI includes 0 for every method and setting.")
+    W("")
+    W(md_table(["direction", "setting", "margin", "margin 95% CI", "CI includes 0"], rows))
+    W(f"**V2a: {'MET' if v2a else 'NOT MET'}** ({sum(v2a_all)} of {len(v2a_all)} method-settings-directions include 0).")
+    W("")
+    verdict["V2a"] = {"met": v2a, "n_include_zero": sum(v2a_all), "n_total": len(v2a_all)}
+
+    # replication
+    W("### Replication check (not a branch)")
+    W("")
+    rep_vals = {}
+    for dn in ("256M_to_256M", "500M_to_500M"):
+        cv_mean = mean(float(fit(u, dn, "ridge", f"c={chosen_c(u, dn, 'self'):g}", bridge="self")["heldout_contrast_cos"]) for u in A_units)
+        best = max(mean(float(fit(u, dn, "ridge", f"c={c:g}", bridge="self")["heldout_contrast_cos"]) for u in A_units) for c in RIDGE_C)
+        rep_vals[dn] = (cv_mean, best)
+    rep_met = all(v[0] >= 0.9 for v in rep_vals.values())
+    W(f"Condition A self-bridge held-out contrast cosine >= 0.9 (earlier run: 0.98 and 0.96). At the CV-chosen c: "
+      f"256M {fmt(rep_vals['256M_to_256M'][0])}, 500M {fmt(rep_vals['500M_to_500M'][0])}; best c over the grid: "
+      f"256M {fmt(rep_vals['256M_to_256M'][1])}, 500M {fmt(rep_vals['500M_to_500M'][1])}. "
+      f"Check at the CV-chosen c: **{'met' if rep_met else 'not met'}**.")
+    W("")
+    verdict["replication_self_bridge_ge_0_9"] = {"met_at_cv_c": rep_met, "values": rep_vals}
+
+    # ------------------------------------------------------------------ 10. notes
+    W("## 10. Notes")
+    W("")
+    W("- Interpretation choices where the spec is silent, and deviations from the spec, are in `DEVIATIONS.md`.")
+    W("- Null rows: `train_cos` and `cv_cos` are against the shuffled targets the fit was given; held-out metrics are against real targets.")
+    W("- Bootstrap: 2,000 resamples of the 200 test scenes, shared across all fits; 95% percentile intervals.")
+    W("- Breakdowns by palette, strength and test domain are in `results/breakdown_palette_strength_domain.csv`.")
+    W("- Spectra and participation ratios: `results/spectra.csv`.")
+    W("- Moving-dot diagnostics: `checks/moving_dot_diagnostics.txt`.")
+    W("")
+    summary_path = RESULTS_DIR / "summary.md"
+    summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    LOG(f"wrote {summary_path}")
+
+    # ------------------------------------------------------------------ bundle scripts
+    bundle = SCRIPTS_DIR / "all_scripts.txt"
+    parts = []
+    for p in sorted(SCRIPTS_DIR.glob("*.py")):
+        parts.append(f"===== scripts/{p.name} =====\n" + p.read_text(encoding="utf-8"))
+    parts.append("===== scripts/run_all.sh =====\n" + (SCRIPTS_DIR / "run_all.sh").read_text(encoding="utf-8"))
+    bundle.write_text("\n".join(parts), encoding="utf-8")
+    LOG(f"wrote {bundle}")
+
+    # ------------------------------------------------------------------ receipt: verdicts + output hashes
+    update_receipt_key("verdicts", "section9", verdict)
+    spec_copy = DATA_DIR / "PREREG_not_committed.md"
+    if spec_copy.exists():
+        update_receipt_key("spec", "preregistration", {
+            "committed_to_repo": False, "reason": "header names model identifiers; repository artifacts must not carry them",
+            "sha256": sha256_file(spec_copy), "bytes": spec_copy.stat().st_size, "lines": spec_copy.read_text(encoding="utf-8").count("\n")})
+    tracked = []
+    for base in (MANIFEST_DIR, CHECKS_DIR, RESULTS_DIR, SCRIPTS_DIR):
+        for p in sorted(base.rglob("*")):
+            if "__pycache__" in p.parts or p.suffix in (".pyc", ".tmp"):
+                continue
+            if p.is_file():
+                tracked.append(p)
+    for extra in ("README.md", "DEVIATIONS.md", ".gitignore"):
+        if (ROOT / extra).exists():
+            tracked.append(ROOT / extra)
+    out_hashes = {str(p.relative_to(ROOT)): {"bytes": p.stat().st_size, "sha256": sha256_file(p)} for p in tracked}
+    update_receipt_key("outputs", "files_sha256", out_hashes)
+    update_receipt_key("timing_s", "06_report", round(time.time() - t0, 1))
+    LOG(f"receipt: {len(out_hashes)} tracked files hashed")
+    LOG("stage 06 done")
+
+
+if __name__ == "__main__":
+    main()
+
+===== scripts/common.py =====
+"""Shared constants and helpers for the wormhole-v2 pipeline.
+
+Every stage script imports this module. Nothing here touches the network or loads a model.
+All randomness is derived from SEED (20261201) through rng_for(); Python's hash() is never used
+because it is salted per process.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import random
+import time
+import zlib
+from pathlib import Path
+
+import numpy as np
+
+SEED = 20261201
+
+ROOT = Path(__file__).resolve().parent.parent        # .../wormhole-v2
+SCRIPTS_DIR = ROOT / "scripts"
+DATA_DIR = ROOT / "data"                              # git-ignored: COCO zip, PNG stimuli, feature caches, logs
+IMG_DIR = DATA_DIR / "images"                         # <sha256>.png  (lossless 512x512 RGB)
+FEAT_DIR = DATA_DIR / "features"                      # features/<model>/<sha256>.npz  key "post": (64, D) float16
+PRE_DIR = DATA_DIR / "pre_connector"                  # pre_connector/<model>/<sha256>.npz  key "pre": (1024, 768) float16
+LOG_DIR = DATA_DIR / "logs"
+MANIFEST_DIR = ROOT / "manifests"
+CHECKS_DIR = ROOT / "checks"
+RESULTS_DIR = ROOT / "results"
+RECEIPT_PATH = ROOT / "receipt.json"
+
+MODELS = {
+    "256M": {"repo": "HuggingFaceTB/SmolVLM-256M-Instruct",
+             "sha": "d039ab0d4b9311b617e8ffec1d06c8464364aeb3", "text_dim": 576},
+    "500M": {"repo": "HuggingFaceTB/SmolVLM-500M-Instruct",
+             "sha": "753c1752602b5e739af7a7fa6947a635051897a3", "text_dim": 960},
+}
+MODEL_NAMES = ("256M", "500M")
+DIRECTIONS = {"256M_to_500M": ("256M", "500M"), "500M_to_256M": ("500M", "256M")}
+
+N_TOKENS = 64          # 8 x 8 grid after the connector's pixel shuffle (scale_factor 4)
+GRID = 8
+CELL = 64              # pixels per grid cell on the 512 canvas
+CANVAS = 512
+PRE_TOKENS = 1024      # 32 x 32 patches of 16 px before the connector
+PRE_DIM = 768          # SigLIP-B hidden size
+
+# Tint geometry: half-open (x0, x1, y0, y1) on the 512 canvas.
+# These are the earlier run's 256-px boxes [22,66,120,187] and [136,66,234,187] scaled by 2.
+BOXES = {"left": (44, 240, 132, 374), "right": (272, 468, 132, 374)}
+PALETTES = {
+    "red_blue": ((204, 48, 56), (22, 74, 198)),          # #cc3038 , #164ac6
+    "yellow_purple": ((234, 190, 20), (139, 50, 169)),   # #eabe14 , #8b32a9
+    "gray": ((128, 128, 128), (128, 128, 128)),          # #808080 on both boxes (baseline only)
+}
+PATTERNS = ("uniform_0.5", "uniform_1.0", "ramp_0.5")
+STRENGTH = {"uniform_0.5": 0.5, "uniform_1.0": 1.0}     # test patterns and their strength
+TINT_PALETTES = ("red_blue", "yellow_purple")
+VARIANTS = tuple((p, c, a) for p in PATTERNS for c in TINT_PALETTES for a in (0, 1))
+TEST_VARIANTS = tuple(v for v in VARIANTS if v[0] in STRENGTH)
+assert len(VARIANTS) == 12 and len(TEST_VARIANTS) == 8
+
+DOMAINS = ("photo", "interface", "line")
+N_BOOT = 2000
+RIDGE_C = (0.02, 0.2, 2.0, 20.0, 100.0)
+PCR_K = (16, 64, 256)
+N_FOLDS = 5
+
+
+def variant_key(v: tuple) -> str:
+    return f"{v[0]}|{v[1]}|a{v[2]}"
+
+
+def rng_for(*tags) -> np.random.Generator:
+    """Deterministic generator from SEED and string/int tags (crc32 of strings, stable across runs)."""
+    entropy = [SEED] + [int(t) if isinstance(t, (int, np.integer)) else zlib.crc32(str(t).encode("utf-8"))
+                        for t in tags]
+    return np.random.default_rng(np.random.SeedSequence(entropy))
+
+
+def seed_everything() -> None:
+    random.seed(SEED)
+    np.random.seed(SEED)
+    try:
+        import torch
+        torch.manual_seed(SEED)
+    except ImportError:
+        pass
+
+
+def sha256_array(arr: np.ndarray) -> str:
+    """SHA-256 of the raw C-ordered buffer. For images: uint8 (512, 512, 3)."""
+    return hashlib.sha256(np.ascontiguousarray(arr).tobytes()).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_csv(path: Path, rows: list[dict], fieldnames: list[str] | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if fieldnames is None:
+        fieldnames = list(rows[0].keys())
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="raise")
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+    os.replace(tmp, path)
+
+
+def read_csv(path: Path) -> list[dict]:
+    with open(path, newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def update_receipt(section: str, payload: dict) -> None:
+    rec = json.loads(RECEIPT_PATH.read_text(encoding="utf-8")) if RECEIPT_PATH.exists() else {}
+    rec[section] = payload
+    rec["last_updated_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    tmp = RECEIPT_PATH.with_name("receipt.json.tmp")
+    tmp.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, RECEIPT_PATH)
+
+
+def update_receipt_key(section: str, key: str, value) -> None:
+    """Set receipt[section][key] without disturbing other keys in the section (used for per-stage timings)."""
+    rec = json.loads(RECEIPT_PATH.read_text(encoding="utf-8")) if RECEIPT_PATH.exists() else {}
+    rec.setdefault(section, {})[key] = value
+    rec["last_updated_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    tmp = RECEIPT_PATH.with_name("receipt.json.tmp")
+    tmp.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, RECEIPT_PATH)
+
+
+class StageLog:
+    """Prints to stdout and appends to data/logs/<stage>.log (git-ignored)."""
+
+    def __init__(self, stage: str):
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self.path = LOG_DIR / f"{stage}.log"
+        self.t0 = time.time()
+
+    def __call__(self, msg: str) -> None:
+        line = f"[{time.strftime('%H:%M:%S')} +{time.time() - self.t0:8.1f}s] {msg}"
+        print(line, flush=True)
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+
+# ---------------------------------------------------------------- tinting (Section 4)
+
+def fill_boxes(base: np.ndarray, pattern: str, palette: str, assignment: int) -> np.ndarray:
+    """Blend the two boxes: pixel = (1 - a) * pixel + a * color, a = strength at that pixel.
+
+    assignment 0: left box gets the palette's first colour, right box the second. assignment 1: swapped.
+    Strength per row: uniform_0.5 -> 0.5, uniform_1.0 -> 1.0, ramp_0.5 -> linspace(0, 0.5) from box top to bottom.
+    Result is rounded to the nearest integer (np.rint) and stored as uint8. Pixels outside the boxes are unchanged.
+    """
+    assert base.shape == (CANVAS, CANVAS, 3) and base.dtype == np.uint8
+    c_first, c_second = PALETTES[palette]
+    colors = ({"left": c_first, "right": c_second} if assignment == 0
+              else {"left": c_second, "right": c_first})
+    out = base.astype(np.float64)
+    for side, (x0, x1, y0, y1) in BOXES.items():
+        h = y1 - y0
+        if pattern == "uniform_0.5":
+            a = np.full(h, 0.5)
+        elif pattern == "uniform_1.0":
+            a = np.full(h, 1.0)
+        elif pattern == "ramp_0.5":
+            a = np.linspace(0.0, 0.5, h)
+        else:
+            raise ValueError(f"unknown pattern {pattern}")
+        a3 = a[:, None, None]
+        col = np.asarray(colors[side], dtype=np.float64)[None, None, :]
+        region = out[y0:y1, x0:x1, :]
+        out[y0:y1, x0:x1, :] = (1.0 - a3) * region + a3 * col
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def gray_image(base: np.ndarray) -> np.ndarray:
+    """Both boxes filled with #808080 at uniform strength 1.0."""
+    return fill_boxes(base, "uniform_1.0", "gray", 0)
+
+
+def box_mask() -> np.ndarray:
+    m = np.zeros((CANVAS, CANVAS), dtype=bool)
+    for x0, x1, y0, y1 in BOXES.values():
+        m[y0:y1, x0:x1] = True
+    return m
+
+===== scripts/test_numerics.py =====
+#!/usr/bin/env python3
+"""Numerical self-tests for the fitting code (run before stage 05; no model or image is needed).
+
+Checks, on synthetic data with known answers:
+  - ridge equals (X^T X + lambda I)^-1 X^T Y, with lambda = c * mean(diag(X^T X));
+  - the effective degrees of freedom equal the trace of the ridge hat matrix;
+  - PCR equals the pseudo-inverse of the rank-k truncation, and k is capped at the numerical rank;
+  - Procrustes returns a semi-orthogonal map and the least-squares scale;
+  - cosine helper, derangement (no fixed points, a permutation), and grouped folds (no scene on both sides).
+Exit status is non-zero on any failure.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import numpy as np  # noqa: E402
+import importlib  # noqa: E402
+
+fit = importlib.import_module("05_fit")
+from common import rng_for  # noqa: E402
+
+
+def check(name: str, cond: bool) -> None:
+    if not cond:
+        raise AssertionError(f"FAILED: {name}")
+    print(f"ok  {name}")
+
+
+def main() -> None:
+    rng = rng_for("unit_test")
+    N, Ds, Dt = 400, 12, 7
+    X = rng.standard_normal((N, Ds)) @ np.diag(np.linspace(3.0, 0.05, Ds))   # decaying spectrum
+    Y = X @ rng.standard_normal((Ds, Dt)) + 0.3 * rng.standard_normal((N, Dt))
+    S = fit.Solver(X)
+
+    for c in (0.02, 2.0):
+        lam = c * np.mean(np.diag(X.T @ X))
+        W_ref = np.linalg.inv(X.T @ X + lam * np.eye(Ds)) @ X.T @ Y
+        W, info = S.fit(Y, "ridge", c)
+        check(f"ridge closed form, c={c}", np.allclose(W, W_ref, rtol=1e-9, atol=1e-10) and abs(info["lambda"] - lam) < 1e-12)
+
+    lam = 2.0 * np.mean(np.diag(X.T @ X))
+    e = S.eigvals_desc()
+    hat_trace = np.trace(X @ np.linalg.inv(X.T @ X + lam * np.eye(Ds)) @ X.T)
+    check("eff_df = sum e/(e+lambda) equals trace of the hat matrix", abs(np.sum(e / (e + lam)) - hat_trace) < 1e-8)
+
+    U, Sv, Vt = np.linalg.svd(X, full_matrices=False)
+    for k in (3, 8, 12):
+        W, info = S.fit(Y, "pcr", k)
+        Xk_pinv = Vt[:k].T @ np.diag(1.0 / Sv[:k]) @ U[:, :k].T
+        check(f"PCR equals truncated pseudo-inverse, k={k}", np.allclose(W, Xk_pinv @ Y, rtol=1e-8, atol=1e-9)
+              and info["rank_used"] == k)
+
+    Xr = X[:, :5] @ rng.standard_normal((5, Ds))            # rank 5
+    Sr = fit.Solver(Xr)
+    _, info = Sr.fit(Y, "pcr", 16)
+    check("PCR k=16 on a rank-5 matrix caps at rank 5", info["rank_used"] == 5 == Sr.rank())
+
+    W, info = S.fit(Y, "procrustes", None)
+    W0 = W / info["scale"]
+    semi = np.allclose(W0.T @ W0, np.eye(Dt), atol=1e-9) if Ds >= Dt else np.allclose(W0 @ W0.T, np.eye(Ds), atol=1e-9)
+    s_star = np.sum((X @ W0) * Y) / np.sum((X @ W0) ** 2)
+    check("Procrustes W0 is semi-orthogonal", semi)
+    check("Procrustes scale equals the least-squares scale", abs(info["scale"] - s_star) < 1e-9)
+
+    P = rng.standard_normal((50, 9))
+    check("cosine of a scaled copy is 1", np.allclose(fit.cos_rows(P, 2.0 * P), 1.0))
+    d = fit.derangement(30, rng_for("d"))
+    check("derangement is a permutation with no fixed points",
+          not np.any(d == np.arange(30)) and sorted(d.tolist()) == list(range(30)))
+
+    scenes = [f"s{i % 7}" for i in range(70)]
+    folds, scheme = fit.make_folds(scenes, ("t",))
+    te_all = np.concatenate([te for _, te in folds])
+    check("5-fold: every record is held out exactly once", sorted(te_all.tolist()) == list(range(70)))
+    check("5-fold: no scene on both sides of any split",
+          all(not (set(np.array(scenes)[tr]) & set(np.array(scenes)[te])) for tr, te in folds))
+    folds2, scheme2 = fit.make_folds(["a"] * 12 + ["b"] * 12, ("t",))
+    check("two scenes use leave-one-scene-out", scheme2.startswith("leave-one-scene-out") and len(folds2) == 2)
+    print("all numerical self-tests passed")
+
+
+if __name__ == "__main__":
+    main()
+
+===== scripts/verify_verdicts.py =====
+#!/usr/bin/env python3
+"""Independent check of the Section 9 verdicts.
+
+Reads only results/fits.csv, results/null_margins.csv, results/cv_choices.csv and receipt.json, and recomputes
+every verdict input with its own code (it does not import 06_report.py). It then asserts that its verdicts match the
+ones stage 06 wrote to receipt.json. Exit status is non-zero on any mismatch.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import RECEIPT_PATH, RESULTS_DIR, read_csv  # noqa: E402
+
+DIRS = ("256M_to_500M", "500M_to_256M")
+A_UNITS = [f"A_s{s}" for s in range(1, 6)]
+C1000 = "C_N1000_s1"
+RIDGE = ["c=0.02", "c=0.2", "c=2", "c=20", "c=100"]
+
+
+def main() -> None:
+    fits = read_csv(RESULTS_DIR / "fits.csv")
+    margins = read_csv(RESULTS_DIR / "null_margins.csv")
+    rec = json.loads(RECEIPT_PATH.read_text(encoding="utf-8"))
+    truth = rec["verdicts"]["section9"]
+
+    def real(unit, d, setting, bridge="cross"):
+        hits = [r for r in fits if r["unit"] == unit and r["direction"] == d and r["setting"] == setting
+                and r["null"] == "False" and r["bridge"] == bridge]
+        assert len(hits) == 1, (unit, d, setting, bridge, len(hits))
+        return hits[0]
+
+    def chosen(unit, d, bridge="cross"):
+        hits = [r for r in fits if r["unit"] == unit and r["direction"] == d and r["null"] == "False"
+                and r["bridge"] == bridge and r["cv_chosen"] == "True"]
+        assert len(hits) == 1, (unit, d, bridge, len(hits))
+        return hits[0]
+
+    def margin(unit, d, setting):
+        hits = [r for r in margins if r["unit"] == unit and r["direction"] == d and r["setting"] == setting
+                and r["bridge"] == "cross"]
+        assert len(hits) == 1
+        return hits[0]
+
+    all_settings = RIDGE + ["k=16", "k=64", "k=256", "scale_fitted"]
+
+    # Predicate 1: training cosine at each seed's CV-chosen c, seed mean >= 0.8 in both directions
+    p1_vals = {d: sum(float(chosen(u, d)["train_cos"]) for u in A_UNITS) / 5 for d in DIRS}
+    p1 = all(v >= 0.8 for v in p1_vals.values())
+    # Predicate 2: seed-mean held-out contrast <= 0.10 at every ridge c, both directions
+    p2_max = {d: max(sum(float(real(u, d, c)["heldout_contrast_cos"]) for u in A_UNITS) / 5 for c in RIDGE)
+              for d in DIRS}
+    p2 = all(v <= 0.10 for v in p2_max.values())
+    # Predicate 3: C1000 at its CV-chosen c: margin CI excludes 0 (lower bound > 0) and beats A's best seed mean
+    p3_parts = {}
+    for d in DIRS:
+        cv = chosen(C1000, d)
+        setting = cv["setting"]
+        m = margin(C1000, d, setting)
+        excl = float(m["margin_ci_lo"]) > 0
+        a_best = max(sum(float(real(u, d, s)["heldout_contrast_cos"]) for u in A_UNITS) / 5 for s in all_settings)
+        p3_parts[d] = (excl, float(cv["heldout_contrast_cos"]) > a_best, setting, a_best)
+    p3 = all(v[0] and v[1] for v in p3_parts.values())
+    v2b = p1 and p2 and p3
+    # V2c: best ridge c (seed mean) minus c = 0.02 (seed mean) >= 0.10, both directions
+    gaps = {}
+    for d in DIRS:
+        means = {c: sum(float(real(u, d, c)["heldout_contrast_cos"]) for u in A_UNITS) / 5 for c in RIDGE}
+        best = max(RIDGE, key=lambda c: means[c])
+        gaps[d] = (best, means[best] - means["c=0.02"])
+    v2c = all(g[1] >= 0.10 for g in gaps.values())
+    # V2a: every C1000 method/setting, both directions: margin CI includes 0
+    n_incl = sum(1 for d in DIRS for s in all_settings
+                 if float(margin(C1000, d, s)["margin_ci_lo"]) <= 0 <= float(margin(C1000, d, s)["margin_ci_hi"]))
+    v2a = n_incl == 2 * len(all_settings)
+    # Replication: self-bridges at their CV-chosen c, seed mean >= 0.9
+    rep = {}
+    for dn in ("256M_to_256M", "500M_to_500M"):
+        rep[dn] = sum(float(chosen(u, dn, "self")["heldout_contrast_cos"]) for u in A_UNITS) / 5
+    rep_met = all(v >= 0.9 for v in rep.values())
+
+    print(f"Predicate 1 (train cos at CV-chosen c >= 0.8): {p1}  values {({d: round(v, 4) for d, v in p1_vals.items()})}")
+    print(f"Predicate 2 (held-out <= 0.10 at every c):   {p2}  max over c {({d: round(v, 4) for d, v in p2_max.items()})}")
+    for d in DIRS:
+        excl, beats, setting, a_best = p3_parts[d]
+        print(f"Predicate 3 {d}: C1000 {setting} CI excludes 0 = {excl}; beats A best {a_best:.4f} = {beats}")
+    print(f"V2b overall: {v2b}")
+    for d in DIRS:
+        print(f"V2c {d}: best {gaps[d][0]} gap {gaps[d][1]:.4f}")
+    print(f"V2c overall: {v2c}")
+    print(f"V2a: {n_incl} of {2 * len(all_settings)} intervals include 0 -> {v2a}")
+    print(f"Replication (self-bridges at CV-chosen c): {({k: round(v, 4) for k, v in rep.items()})} -> {rep_met}")
+
+    checks = [
+        ("V2b", v2b, truth["V2b"]["met"]),
+        ("predicate 1", p1, truth["V2b"]["p1_met"]),
+        ("predicate 2", p2, truth["V2b"]["p2_met"]),
+        ("predicate 3", p3, truth["V2b"]["p3_met"]),
+        ("V2c", v2c, truth["V2c"]["met"]),
+        ("V2a", v2a, truth["V2a"]["met"]),
+        ("replication", rep_met, truth["replication_self_bridge_ge_0_9"]["met_at_cv_c"]),
+    ]
+    bad = [name for name, mine, theirs in checks if bool(mine) != bool(theirs)]
+    for name, mine, theirs in checks:
+        print(f"  {name:12s} independent={bool(mine)!s:5s} stage06={bool(theirs)!s:5s} {'ok' if bool(mine) == bool(theirs) else 'MISMATCH'}")
+    if bad:
+        raise SystemExit(f"verdict mismatch: {bad}")
+    print("all verdicts agree with stage 06")
+
+
+if __name__ == "__main__":
+    main()
+
+===== scripts/run_all.sh =====
+#!/usr/bin/env bash
+# Runs every stage in order. Each stage skips work it has already done (caches keyed by SHA-256),
+# so a crash or a restart resumes where it stopped.
+#
+# Usage (from the repository root, with the venv described in README.md active):
+#   PY=python3 bash wormhole-v2/scripts/run_all.sh
+set -euo pipefail
+PY="${PY:-python3}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+for stage in 00_env_and_models 01_stimuli 02_conditions_and_tint 03_extract_features 04_checks test_numerics 05_fit 06_report; do
+  echo "== ${stage}"
+  "${PY}" "${HERE}/${stage}.py"
+done
