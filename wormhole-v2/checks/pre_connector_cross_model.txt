@@ -1,0 +1,3 @@
+Pre-connector (vision encoder output) comparison between the two models on the 64 moving-dot images.
+Mean cosine (flattened 1024x768): 0.140338 (min 0.101785, max 0.168018).
+The encoder weights differ in every tensor (checks/encoder_hash.csv), so this is expected to be well below 1.

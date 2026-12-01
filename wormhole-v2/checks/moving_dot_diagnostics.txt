@@ -1,0 +1,12 @@
+Moving-dot diagnostics (informational; the pass/fail rule uses only the argmax agreement).
+Chebyshev distance in grid cells between the peak token and the true cell, and the share of total
+residual norm inside the 3 x 3 neighbourhood of the true cell (uniform spread = 9/64 = 0.1406).
+
+256M: peak distance histogram (cells -> count) {0: 64}
+256M: mean peak distance 0.000 cells; median share of norm in 3x3 0.1904
+256M: peaks at the transposed position (col*8+row): 8 of 64
+
+500M: peak distance histogram (cells -> count) {0: 36, 1: 7, 2: 4, 3: 6, 4: 4, 5: 1, 6: 4, 7: 2}
+500M: mean peak distance 1.438 cells; median share of norm in 3x3 0.1561
+500M: peaks at the transposed position (col*8+row): 4 of 64
+

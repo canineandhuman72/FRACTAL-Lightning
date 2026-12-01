@@ -1,4 +1,46 @@
 {
+  "checks": {
+    "determinism": {
+      "256M": {
+        "max_abs_diff_fresh_fp16_vs_stored_post": 0.0,
+        "max_abs_diff_fresh_fp16_vs_stored_pre": 0.0,
+        "max_abs_diff_run1_vs_run2_fp32": 0.0
+      },
+      "500M": {
+        "max_abs_diff_fresh_fp16_vs_stored_post": 0.0,
+        "max_abs_diff_fresh_fp16_vs_stored_pre": 0.0,
+        "max_abs_diff_run1_vs_run2_fp32": 0.0
+      },
+      "images": [
+        "ddeab8ad09d5d4a274ae2fc0a6505507e5ea24d51365c99701894a84077f3ca5",
+        "c3128050eeea998916a47aef838b9262deb00abe524bfc62fd42c8a86cc1f20a",
+        "bb29af0ea9782f4e3ccf7c48992d39f647bb7863b34a0e2deee8569043364916",
+        "8cd6890d86263a7eef3d4d933074a7caa653b55f8aebacc688d3f68d9ef4040a",
+        "03e3eabba0e5f0aeb5b9b57c00438b081713b5c141723eeb64f6bd7b2c280ad8"
+      ]
+    },
+    "moving_dot": {
+      "accuracy_256M_argmax_equals_cell": 1.0,
+      "accuracy_500M_argmax_equals_cell": 0.5625,
+      "agreement_same_token_256M_500M": 0.5625,
+      "agreement_threshold": 0.9,
+      "criterion": "agreement >= 90% of positions (Section 7)",
+      "n_images": 64,
+      "pass": false,
+      "token_order": "row-major, token index = row * 8 + col (verified by accuracy above)"
+    },
+    "pre_connector_cross_model": {
+      "max": 0.16801818466200055,
+      "mean_cosine_256M_vs_500M_pre_connector": 0.14033802175868784,
+      "min": 0.10178477686441442,
+      "n_images": 64,
+      "note": "flattened (1024 x 768) pre-connector outputs",
+      "shape": [
+        1024,
+        768
+      ]
+    }
+  },
   "coco": {
     "n_selected": 1250,
     "n_val2017_images": 5000,
@@ -96,7 +138,55 @@
     "torch_threads": 4,
     "transformers": "5.25.0"
   },
-  "last_updated_utc": "2026-12-01T19:55:36Z",
+  "feature_extraction": {
+    "forward": "model.get_image_features(pixel_values) on CPU, float32, batch of 1",
+    "images_total": 5608,
+    "per_model": {
+      "256M": {
+        "images_encoded_this_run": 5608,
+        "max_relative_fp16_rounding_error": 0.0002190910599892959,
+        "median_relative_fp16_rounding_error": 0.00020828437845921144,
+        "n_files_verified": 5608,
+        "post_dtype": "float16",
+        "post_shape": [
+          64,
+          576
+        ],
+        "pre_dtype": "float16",
+        "pre_shape": [
+          1024,
+          768
+        ]
+      },
+      "500M": {
+        "images_encoded_this_run": 5608,
+        "max_relative_fp16_rounding_error": 0.00021761316747870296,
+        "median_relative_fp16_rounding_error": 0.00020549155306071043,
+        "n_files_verified": 5608,
+        "post_dtype": "float16",
+        "post_shape": [
+          64,
+          960
+        ],
+        "pre_dtype": "float16",
+        "pre_shape": [
+          1024,
+          768
+        ]
+      }
+    },
+    "processor_args": {
+      "do_image_splitting": false,
+      "max_image_size": {
+        "longest_edge": 512
+      },
+      "size": {
+        "longest_edge": 512
+      }
+    },
+    "stored_as": "float16 .npz per image, keys: post (features), pre (vision-encoder output before connector)"
+  },
+  "last_updated_utc": "2026-12-01T21:59:15Z",
   "models": {
     "256M": {
       "model_safetensors_bytes": 513028808,
@@ -155,6 +245,8 @@
   "timing_s": {
     "00_env_and_models": 2.5,
     "01_stimuli": 135.0,
-    "02_conditions_and_tint": 424.8
+    "02_conditions_and_tint": 424.8,
+    "03_extract_features": 7308.3,
+    "04_checks": 16.0
   }
 }

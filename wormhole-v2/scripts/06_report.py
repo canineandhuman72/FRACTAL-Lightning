@@ -428,7 +428,9 @@ def main() -> None:
     tracked = []
     for base in (MANIFEST_DIR, CHECKS_DIR, RESULTS_DIR, SCRIPTS_DIR):
         for p in sorted(base.rglob("*")):
-            if p.is_file() and not p.name.endswith(".tmp"):
+            if "__pycache__" in p.parts or p.suffix in (".pyc", ".tmp"):
+                continue
+            if p.is_file():
                 tracked.append(p)
     for extra in ("README.md", "DEVIATIONS.md", ".gitignore"):
         if (ROOT / extra).exists():

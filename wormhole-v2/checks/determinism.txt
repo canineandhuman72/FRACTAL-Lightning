@@ -1,0 +1,11 @@
+Determinism: 5 test-set images, each encoded twice per model in fresh forward passes (CPU, float32, batch 1).
+Images (SHA-256): ddeab8ad09d5d4a274ae2fc0a6505507e5ea24d51365c99701894a84077f3ca5, c3128050eeea998916a47aef838b9262deb00abe524bfc62fd42c8a86cc1f20a, bb29af0ea9782f4e3ccf7c48992d39f647bb7863b34a0e2deee8569043364916, 8cd6890d86263a7eef3d4d933074a7caa653b55f8aebacc688d3f68d9ef4040a, 03e3eabba0e5f0aeb5b9b57c00438b081713b5c141723eeb64f6bd7b2c280ad8
+
+256M:
+  largest absolute difference, run 1 vs run 2 (fp32, post and pre): 0.000000e+00
+  largest absolute difference, fresh fp16-rounded vs stored post features: 0.000000e+00
+  largest absolute difference, fresh fp16-rounded vs stored pre features: 0.000000e+00
+500M:
+  largest absolute difference, run 1 vs run 2 (fp32, post and pre): 0.000000e+00
+  largest absolute difference, fresh fp16-rounded vs stored post features: 0.000000e+00
+  largest absolute difference, fresh fp16-rounded vs stored pre features: 0.000000e+00
