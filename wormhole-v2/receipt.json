@@ -1,0 +1,160 @@
+{
+  "coco": {
+    "n_selected": 1250,
+    "n_val2017_images": 5000,
+    "url": "http://images.cocodataset.org/zips/val2017.zip",
+    "use": "research only; images kept local (data/, git-ignored)",
+    "zip_bytes": 815585330,
+    "zip_sha256": "4f7e2ccb2866ec5041993c9cf2a952bbed69647b115d0f74da7ce8f4bef82f05"
+  },
+  "conditions_and_images": {
+    "n_blank_images": 1,
+    "n_gray_images": 1437,
+    "n_images_by_kind": {
+      "blank": 1,
+      "gray": 1437,
+      "moving_dot": 64,
+      "tinted": 4106
+    },
+    "n_images_to_encode_total": 5608,
+    "n_moving_dot_images": 64,
+    "n_records_test": 1600,
+    "n_records_train_total": 2680,
+    "n_test_scenes": 200,
+    "n_unique_tinted_images": 4106,
+    "n_unique_train_scenes": 1237,
+    "n_units_train": 27,
+    "palettes_used": [
+      "red_blue",
+      "yellow_purple"
+    ],
+    "patterns": [
+      "uniform_0.5",
+      "uniform_1.0",
+      "ramp_0.5"
+    ],
+    "tint_boxes": {
+      "left": [
+        44,
+        240,
+        132,
+        374
+      ],
+      "right": [
+        272,
+        468,
+        132,
+        374
+      ]
+    }
+  },
+  "encoder_check": {
+    "all_tensors_identical": false,
+    "hash_method": "SHA-256 of stored tensor bytes (bfloat16 viewed as int16)",
+    "n_names_identical_hash": 0,
+    "n_names_in_both": 197,
+    "n_names_matching_shape": 197,
+    "n_vision_tensors_256M": 197,
+    "n_vision_tensors_500M": 197,
+    "relative_l2_diff_256M_vs_500M": {
+      "definition": "||W_256M - W_500M||_2 / ||W_256M||_2 per tensor (float32 values)",
+      "max": 0.5573700666427612,
+      "median": 0.018810661509633064,
+      "min": 0.001128680887632072
+    },
+    "top_level_prefixes": {
+      "256M": [
+        "lm_head.weight",
+        "model.connector",
+        "model.text_model",
+        "model.vision_model"
+      ],
+      "500M": [
+        "lm_head.weight",
+        "model.connector",
+        "model.text_model",
+        "model.vision_model"
+      ]
+    },
+    "vision_prefix": "model.vision_model."
+  },
+  "environment": {
+    "cpu_model": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "device": "cpu",
+    "forward_dtype": "float32",
+    "gpu": "none (no CUDA device; CPU float32 per Section 2)",
+    "huggingface_hub": "2.5.0",
+    "logical_cpus": 4,
+    "numpy": "2.5.5",
+    "pillow": "13.0.0",
+    "platform": "Linux-6.18.44-fc-v1045-x86_64-with-glibc2.39",
+    "python": "3.13.18",
+    "ram_gib": 15.71,
+    "safetensors": "0.8.0",
+    "seed": 20261201,
+    "torch": "2.15.0+cpu",
+    "torch_threads": 4,
+    "transformers": "5.25.0"
+  },
+  "last_updated_utc": "2026-12-01T19:55:36Z",
+  "models": {
+    "256M": {
+      "model_safetensors_bytes": 513028808,
+      "model_safetensors_sha256": "74dea5904032e5ae99a2e0eef5179e6ac0f1dedc3ab0c7c2a5d4d387c843203e",
+      "repo": "HuggingFaceTB/SmolVLM-256M-Instruct",
+      "resolved_by": "huggingface_hub.model_info(...).sha",
+      "revision_sha": "d039ab0d4b9311b617e8ffec1d06c8464364aeb3",
+      "text_dim": 576
+    },
+    "500M": {
+      "model_safetensors_bytes": 1015025832,
+      "model_safetensors_sha256": "d05b567eeaf534e83d375551f068ed57b5f52d37c657197f644af5ef9db091a2",
+      "repo": "HuggingFaceTB/SmolVLM-500M-Instruct",
+      "resolved_by": "huggingface_hub.model_info(...).sha",
+      "revision_sha": "753c1752602b5e739af7a7fa6947a635051897a3",
+      "text_dim": 960
+    }
+  },
+  "processor": {
+    "256M": {
+      "class": "Idefics3ImageProcessorPil",
+      "do_image_splitting": false,
+      "max_image_size": {
+        "longest_edge": 512
+      },
+      "size": {
+        "longest_edge": 512
+      }
+    },
+    "500M": {
+      "class": "Idefics3ImageProcessorPil",
+      "do_image_splitting": false,
+      "max_image_size": {
+        "longest_edge": 512
+      },
+      "size": {
+        "longest_edge": 512
+      }
+    }
+  },
+  "stimuli": {
+    "crop_resize": "center square crop (min side), resize to 512x512 with PIL LANCZOS, RGB uint8",
+    "font": "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "hash": "SHA-256 of raw uint8 (512,512,3) C-order buffer",
+    "n_scenes": 1550,
+    "photo_sampling": "numpy default_rng(SeedSequence([20261201, crc32('photo_sample')])).choice(5000, 1250, replace=False)",
+    "split_counts": {
+      "interface_pool": 130,
+      "interface_test": 20,
+      "line_pool": 130,
+      "line_test": 20,
+      "photo_pool": 1090,
+      "photo_test": 160
+    }
+  },
+  "timing_s": {
+    "00_env_and_models": 2.5,
+    "01_stimuli": 135.0,
+    "02_conditions_and_tint": 424.8
+  }
+}
