@@ -1,0 +1,10 @@
+# Versions used for the preregistered run (receipt.json [environment]).
+# torch: install the CPU build, e.g.  pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0
+transformers==5.25.0
+huggingface_hub==2.5.0
+safetensors==0.8.0
+numpy==2.5.5
+pillow==13.0.0
+# static checks only (scripts/*.py); not needed to run the pipeline
+pyflakes==4.1.0

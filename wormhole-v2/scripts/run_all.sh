@@ -7,7 +7,7 @@
 set -euo pipefail
 PY="${PY:-python3}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-for stage in 00_env_and_models 01_stimuli 02_conditions_and_tint 03_extract_features 04_checks test_numerics 05_fit 06_report; do
+for stage in 00_env_and_models 01_stimuli 02_conditions_and_tint 03_extract_features 04_checks test_numerics 05_fit 06_report verify_verdicts; do
   echo "== ${stage}"
   "${PY}" "${HERE}/${stage}.py"
 done

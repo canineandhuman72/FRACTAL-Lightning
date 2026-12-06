@@ -24,7 +24,7 @@ Nothing in Section 9 was edited. No verdict was adjusted to fit a different read
    vision-encoder tensor is identical across the two models. They are not: `checks/encoder_hash.csv` shows 197 of
    197 tensor names match in name and shape, and 0 of 197 are identical (median relative L2 difference in
    `receipt.json [encoder_check]`). The control therefore did not run, as the spec's wording requires.
-   Pre-connector outputs were still saved for every image and both models, as Section 3 asks (see interpretation 14).
+   Pre-connector outputs were still saved for every image and both models, as Section 3 asks (see interpretation 15).
 
 3. **Processor arguments.** Section 3 names `do_image_splitting=False` and `size={"longest_edge": 512}`. The installed
    processor also takes `max_image_size`. Its class default is 364, and with splitting off the square step resizes to
@@ -34,79 +34,79 @@ Nothing in Section 9 was edited. No verdict was adjusted to fit a different read
 
 ## Interpretations
 
-3. **Processor backend and normalization.** `AutoImageProcessor` resolved to `Idefics3ImageProcessorPil` in this
+4. **Processor backend and normalization.** `AutoImageProcessor` resolved to `Idefics3ImageProcessorPil` in this
    environment, so resizing used PIL LANCZOS. Normalization uses the mean and std of 0.5 from each model's Hub config,
    not the ImageNet constants that appear in the class defaults. Both processors produced identical `pixel_values`,
    which stage 03 asserts for every image.
 
-4. **Hashing.** "SHA-256 of the image" is the SHA-256 of the raw uint8 buffer of the 512 x 512 x 3 array in C order.
+5. **Hashing.** "SHA-256 of the image" is the SHA-256 of the raw uint8 buffer of the 512 x 512 x 3 array in C order.
    Stored files are lossless PNGs named by that hash, and a PNG round trip is checked on every write.
 
-5. **Tint boxes.** Boxes are half-open, so the left box is `x in [44, 240)`, `y in [132, 374)` and the right box is
+6. **Tint boxes.** Boxes are half-open, so the left box is `x in [44, 240)`, `y in [132, 374)` and the right box is
    `x in [272, 468)`, `y in [132, 374)`. This matches the earlier run's 256-pixel boxes scaled by 2 under slice semantics.
    Visual check: `data/contact_sheet_test_scenes.png` (not committed) shows the outlines drawn on a base image, the
    gray image, and six test variants for one photo, one interface and one line-art scene. The assignment swap and
    the strength levels are visible in it.
 
-6. **Ramp pattern.** Strength rises from 0 at the top row of each box to 0.5 at the bottom row, using
+7. **Ramp pattern.** Strength rises from 0 at the top row of each box to 0.5 at the bottom row, using
    `np.linspace(0, 0.5, 242)` over the 242 rows. Both boxes follow the same ramp.
 
-7. **Tinted pixels.** Values are computed in float64 and rounded to the nearest integer with `np.rint`
+8. **Tinted pixels.** Values are computed in float64 and rounded to the nearest integer with `np.rint`
    (round half to even), then stored as uint8. Pixels outside the boxes are unchanged.
 
-8. **Scene draws.** Each domain's test scenes come from a seeded permutation (`160 / 20 / 20`). Stage 01 asserts the
+9. **Scene draws.** Each domain's test scenes come from a seeded permutation (`160 / 20 / 20`). Stage 01 asserts the
    split counts.
 
-9. **Condition A seeds.** "5 seeds, each with different scenes" was read as 10 distinct photo scenes, with seed k
+10. **Condition A seeds.** "5 seeds, each with different scenes" was read as 10 distinct photo scenes, with seed k
    using the pair at permutation positions `2k` and `2k+1`. That makes the five seeds disjoint.
 
-10. **Domain proportions in B and C.** Counts come from largest-remainder rounding of the pool's proportions
+11. **Domain proportions in B and C.** Counts come from largest-remainder rounding of the pool's proportions
     (photo 1,090, interface 130, line-art 130), with ties broken toward photo, then interface, then line-art.
     Resulting counts: N = 6 gives 5 photo, 1 interface, 0 line-art; N = 12 gives 10, 1, 1; N = 24 gives 20, 2, 2;
     N = 100 gives 81, 10, 9; N = 300 gives 242, 29, 29; N = 1,000 gives 808, 96, 96. For N = 6 the largest-remainder
     rule leaves no line-art scene in any B_S6 unit. That follows from the rule, and it is reported, not patched.
 
-11. **Variant schedule.** Condition B: a seeded permutation of the 12 variants is repeated twice, giving 24 slots.
+12. **Variant schedule.** Condition B: a seeded permutation of the 12 variants is repeated twice, giving 24 slots.
     Scene i takes the slots `[i*v, (i+1)*v)` with `v = 24/S`. Every variant then appears exactly twice per unit, and
     no scene repeats a variant. Condition C: scene i takes variant `P[i mod 12]` from a seeded permutation `P`.
     `manifests/conditions.csv` lists the pattern, palette and assignment balance for every unit.
 
-12. **Cross-validation folds.** Scenes are shuffled with a seeded permutation and assigned round-robin to 5 folds.
+13. **Cross-validation folds.** Scenes are shuffled with a seeded permutation and assigned round-robin to 5 folds.
     Sets with fewer than 5 scenes (condition A, 2 scenes) use leave-one-scene-out, so each A fold trains on one
     scene's 12 variants. Folds are grouped by scene. `scripts/test_numerics.py` asserts that every record is held out
     exactly once and that no scene appears on both sides of any split.
 
-13. **Ridge penalty choice.** The chosen c is the one with the highest mean CV record cosine. If two c values tie
+14. **Ridge penalty choice.** The chosen c is the one with the highest mean CV record cosine. If two c values tie
     exactly, the smaller c is chosen. Only ridge is chosen by CV. PCR and Procrustes report CV cosines but have no
     selection step.
 
-14. **Pre-connector storage.** Section 3 asks for the vision-encoder output before the connector, which is saved for
+15. **Pre-connector storage.** Section 3 asks for the vision-encoder output before the connector, which is saved for
     every image and both models as float16 (`data/pre_connector/`, about 17 GB, not committed). Section 7 uses it only
     for the upper-bound control (deviation 2). It is kept because the spec asks for it, not because any reported
     result depends on it. The cross-model comparison in `checks/pre_connector_cross_model.txt` is informational.
 
-15. **PCR.** The top k singular directions come from `numpy.linalg.svd(X)` on the full float64 training matrix. Rank
+16. **PCR.** The top k singular directions come from `numpy.linalg.svd(X)` on the full float64 training matrix. Rank
     uses numpy's `matrix_rank` convention, `max(N, D) * eps * sigma_max`. k is capped at that rank. The fitted map is
     `W = V_k S_k^-1 U_k^T Y`, checked against the truncated pseudo-inverse in `scripts/test_numerics.py`.
 
-16. **Procrustes with unequal widths.** For 256M to 500M, `X^T Y` is 576 x 960. The thin SVD gives `W0 = U V^T` of
+17. **Procrustes with unequal widths.** For 256M to 500M, `X^T Y` is 576 x 960. The thin SVD gives `W0 = U V^T` of
     shape 576 x 960, a semi-orthogonal map whose rank is the smaller width. The scale is
     `trace(W0^T X^T Y) / ||X W0||_F^2`, computed as `sum(W0 * X^T Y) / trace(W0^T (X^T X) W0)`. The scale is checked
     against the least-squares scale in `scripts/test_numerics.py`.
 
-17. **Null fits.** For each training set and direction, one seeded derangement is drawn and shared across every
+18. **Null fits.** For each training set and direction, one seeded derangement is drawn and shared across every
     setting. Null rows report `train_cos` and `cv_cos` against the shuffled targets the fit was given. Their held-out
     metrics use the real held-out targets, because the spec's null margin compares real and null held-out contrast.
 
-18. **Contrast statistic and bootstrap.** The held-out contrast cosine is the mean of the 800 pair cosines. Each
+19. **Contrast statistic and bootstrap.** The held-out contrast cosine is the mean of the 800 pair cosines. Each
     test scene contributes four pairs (two palettes x two strengths), so resampling scenes and taking the mean is
     the same as resampling pairs by scene. The 2,000 bootstrap resamples are drawn once and shared across all fits,
     so margins are paired by scene. Intervals are 2.5th and 97.5th percentiles.
 
-19. **Condition-level values.** Seeds are averaged with equal weight. Ranges over seeds are reported alongside every
+20. **Condition-level values.** Seeds are averaged with equal weight. Ranges over seeds are reported alongside every
     seed mean in `results/summary.md`.
 
-20. **Operational reading of Section 9.** The rules were coded as follows (`scripts/06_report.py`).
+21. **Operational reading of Section 9.** The rules were coded as follows (`scripts/06_report.py`).
     - V2b predicate 1: seed-mean training cosine at each seed's CV-chosen c, both directions at least 0.8.
       Values at c = 0.02 are reported as well.
     - V2b predicate 2: seed-mean held-out contrast at every ridge c, both directions at most 0.10.
@@ -117,18 +117,18 @@ Nothing in Section 9 was edited. No verdict was adjusted to fit a different read
     - V2a: in C N = 1,000, the real-minus-null CI includes 0 for every method and setting, both directions.
     - Replication: A self-bridge seed-mean held-out contrast at the CV-chosen c is at least 0.9, both self-bridges.
 
-21. **Moving-dot warning.** Section 7 requires a warning at the top of `summary.md` when agreement is below 90%.
+22. **Moving-dot warning.** Section 7 requires a warning at the top of `summary.md` when agreement is below 90%.
     Agreement is 56.25% (36 of 64). The warning is in the summary. Per the spec, the run continued. Diagnostics are in
     `checks/moving_dot_diagnostics.txt`. They are informational and do not change the pass/fail rule.
 
-22. **Determinism images.** Stage 04 takes the first TEST record of each of the first five distinct test scenes in
+23. **Determinism images.** Stage 04 takes the first TEST record of each of the first five distinct test scenes in
     `records.csv` order. Each of those tinted images is encoded twice per model in fresh forward passes.
 
-23. **Stimulus details the spec leaves open.** Interface scenes use DejaVu Sans with 28 short UI labels, random
+24. **Stimulus details the spec leaves open.** Interface scenes use DejaVu Sans with 28 short UI labels, random
     rounded cards and buttons, and a few text strings, circles and triangles. Line-art scenes use strokes of width 3 to 8
     px, arcs, open and closed polylines, drawn with PIL. Both are seeded per image through `rng_for`.
 
-24. **COCO transfer.** The zip was fetched over plain HTTP from `images.cocodataset.org` (815.6 MB). Only the 1,250
+25. **COCO transfer.** The zip was fetched over plain HTTP from `images.cocodataset.org` (815.6 MB). Only the 1,250
     sampled JPEGs were extracted. No EXIF orientation step was applied: I checked all 1,250 files and none has an EXIF
     block, so there is nothing to apply. The sample includes portrait frames (480 x 640), which the center crop handles.
 
